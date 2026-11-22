@@ -52,6 +52,10 @@ _DENSE_V = None
 # MLX, RBF: the starting ratio of Metal's SV-weight query speed to the CPU's
 # (_SplitQuery adapts it per batch); 3.3-4.6x on an M4 against 10 threads
 _METAL_QUERY_RATIO = 3.0
+# Batches before the first one-row Metal probe once _SplitQuery gives Metal
+# no rows; each probe that still waits doubles it, up to _SPLIT_PROBE_MAX
+_SPLIT_PROBE = 8
+_SPLIT_PROBE_MAX = 128
 
 
 def _explain_lmer(
@@ -238,6 +242,72 @@ def _explain_lmer(
     return np.concatenate(parts)
 
 
+def _explain_lmer_cuda(
+    model,
+    x,
+    lengths,
+    V,
+    index,
+    coef,
+    inv_ds,
+    masks,
+    levels,
+    table_a,
+    table_b,
+    gamma,
+    batch_size,
+    verbose,
+    perturbation,
+):
+    """_explain_lmer's loop on CUDA (_explain_lmer_gpu); V, the masks and the
+    l-mer index's arrays are uploaded once and kept in the model's caches."""
+    import cupy as cp
+
+    base = model.kernel.base
+    l = base.l
+    c = model._sv_cache
+    if index is None:
+        if "explain_V_cuda" not in c:
+            c["explain_V_cuda"] = cp.asarray(V)
+        V = c["explain_V_cuda"]
+        offsets = ids = vals = None
+    else:
+        offsets, ids, _, _, vals = index._arrays("cuda")
+        coef_d = cp.asarray(coef)
+        inv_ds_d = cp.asarray(inv_ds)
+    masks, levels = cp.asarray(masks), cp.asarray(levels)
+    table_a = cp.asarray(table_a, dtype=cp.float64)
+    table_b = cp.asarray(table_b, dtype=cp.float64)
+
+    B, seqlen = x.shape[0], x.shape[-1]
+    out = cp.empty((B, 4, seqlen), dtype=cp.float64)
+    for b0, packed_x, packed_x_rc, wx in _batches(
+        base, x, lengths, batch_size, verbose
+    ):
+        inv_dx = _inv_dx(base, packed_x, packed_x_rc)
+        w = None
+        if index is not None:
+            w = _rbf_weights(index, packed_x, inv_dx, coef_d, inv_ds_d, gamma)
+        out[b0 : b0 + batch_size] = _explain_lmer_gpu(
+            packed_x,
+            inv_dx,
+            V,
+            offsets,
+            ids,
+            w,
+            masks,
+            levels,
+            table_a,
+            table_b,
+            l,
+            seqlen,
+            perturbation,
+            wx,
+            vals,
+        )
+    return out
+
+
 class _SplitQuery:
     """The SV-weight query of each batch of RBF rows (MLX), split between Metal
     and the CPU: the first rows go to Metal (LmerIndex.pairwise_metal,
@@ -246,15 +316,35 @@ class _SplitQuery:
     CPU, int32 counts combined in float64). The Metal share follows the
     measured speeds: when the CPU waits for Metal, the GPU's time for its rows
     (including the explain kernel queued ahead of them) sets the ratio;
-    when it doesn't, the GPU was faster than assumed and its share grows."""
+    when it doesn't, the GPU was faster than assumed and its share grows.
+
+    When the explain kernel keeps the GPU busy (perturbation on short
+    queries through the index sums), the share falls to one row, and once
+    the CPU still waits for that row Metal gets none: even one Metal row makes the CPU wait for the previous
+    batch's kernel before launching the next, leaving the GPU idle while the
+    host combines, weighs and uploads (2000 x 51 bp perturbation on an M5,
+    dsQTL -t 3: 5.23 s with a one-row floor, 4.94 s with the CPU query
+    alone). After _SPLIT_PROBE such batches one row goes to Metal again to
+    re-measure, the interval doubling while probes still wait (each costs
+    that idle gap once)."""
 
     def __init__(self, index):
         self.index = index
         self.ratio = _METAL_QUERY_RATIO  # Metal rows per CPU row in equal time
+        self.cpu_only = 0  # consecutive batches queried on the CPU alone
+        self.probe = _SPLIT_PROBE  # CPU-only batches before the next probe
 
     def weights(self, packed_x, inv_dx, coef, inv_ds, gamma):
         B = len(packed_x)
-        g = min(B, max(1, round(B * self.ratio / (1 + self.ratio))))
+        g = min(B, round(B * self.ratio / (1 + self.ratio)))
+        if g == 0:
+            self.cpu_only += 1
+            if self.cpu_only < self.probe:
+                k_raw = self.index.pairwise(np.ascontiguousarray(packed_x))
+                return _rbf_weights_of(k_raw, inv_dx, coef, inv_ds, gamma)
+            g = 1  # probe
+        self.ratio_was_zero = self.ratio == 0.0
+        self.cpu_only = 0
         finish = self.index.pairwise_metal(packed_x[:g])
         t0 = time.perf_counter()
         k_cpu = self.index.pairwise(np.ascontiguousarray(packed_x[g:])) if g < B else None
@@ -266,8 +356,16 @@ class _SplitQuery:
             if t_wait > 0.05 * t_cpu:
                 self.ratio = cpu_row / ((t_cpu + t_wait) / g)
             else:
-                self.ratio *= 1.25
-            self.ratio = min(max(self.ratio, 0.05), 50.0)
+                # Metal kept up with its g rows: at least g / (B - g)
+                self.ratio = max(self.ratio, g / (B - g)) * 1.25
+            self.ratio = min(max(self.ratio, 1e-3), 50.0)
+            if g == 1 and t_wait > 0.05 * t_cpu:
+                # Waited for a single row: the GPU is busy with explain kernels
+                if self.ratio_was_zero:
+                    self.probe = min(2 * self.probe, _SPLIT_PROBE_MAX)
+                self.ratio = 0.0
+            elif self.ratio > 0:
+                self.probe = _SPLIT_PROBE
         k_raw = k_gpu if k_cpu is None else np.concatenate([k_gpu, k_cpu])
         return _rbf_weights_of(k_raw, inv_dx, coef, inv_ds, gamma)
 
