@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
 
 from gkmsvm.fasta import read_fasta
 from gkmsvm.importers import _open_auto, build_model

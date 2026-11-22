@@ -72,7 +72,6 @@ import gc
 import os
 import sys
 import time
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -253,9 +252,9 @@ def run_task4_cell_line(
 
     data = _load_task4_h5(cell_line)
     if data is not None:
-        print(f"  Loaded from H5 (pre-exported)")
+        print("  Loaded from H5 (pre-exported)")
     else:
-        print(f"  H5 not found, falling back to BED+FASTA extraction...")
+        print("  H5 not found, falling back to BED+FASTA extraction...")
         data = _load_task4_bed(cell_line)
         if data is None:
             print(f"  SKIP {cell_line}: missing data files", file=sys.stderr)
@@ -276,9 +275,9 @@ def run_task4_cell_line(
     print(f"  Center-cropped {DART_SEQ_LEN} bp → {sv_len} bp")
 
     t0 = time.perf_counter()
-    print(f"  Scoring IDR peaks...")
+    print("  Scoring IDR peaks...")
     idr_scores = _score_sequences(model, idr_seqs, batch_size, device, verbose)
-    print(f"  Scoring nonpeaks...")
+    print("  Scoring nonpeaks...")
     nonpeak_scores = _score_sequences(model, nonpeak_seqs, batch_size, device, verbose)
     elapsed = time.perf_counter() - t0
     total_seqs = len(idr_seqs) + len(nonpeak_seqs)
@@ -437,9 +436,9 @@ def _vep_kernel(
     a1_crop = _center_crop(a1_seqs, sv_len)
     a2_crop = _center_crop(a2_seqs, sv_len)
     print(f"  [kernel] Center-cropped {a1_seqs.shape[2]} bp → {sv_len} bp")
-    print(f"  [kernel] Scoring allele1...")
+    print("  [kernel] Scoring allele1...")
     s1 = _score_sequences(model, a1_crop, batch_size, device, verbose)
-    print(f"  [kernel] Scoring allele2...")
+    print("  [kernel] Scoring allele2...")
     s2 = _score_sequences(model, a2_crop, batch_size, device, verbose)
     return s2 - s1
 
@@ -458,7 +457,7 @@ def _vep_gkmexplain(
     a2_crop = _center_crop(a2_seqs, sv_len)
 
     print(f"  [gkmexplain] Center-cropped {a1_seqs.shape[2]} bp → {sv_len} bp")
-    print(f"  [gkmexplain] Computing via score_variants(method='gkmexplain')...")
+    print("  [gkmexplain] Computing via score_variants(method='gkmexplain')...")
 
     return model.score_variants(
         a1_crop,
@@ -860,7 +859,7 @@ def main():
 
         download_dart_data(WORK_DIR, tasks=tuple(tasks_needed))
 
-    print(f"DART-Eval benchmark")
+    print("DART-Eval benchmark")
     print(f"  Model: {args.model}")
     print(f"  Device: {args.device}")
     print(f"  Data: {WORK_DIR}")
@@ -929,7 +928,7 @@ def main():
 
     activity_results = [r for r in results if "cell_line" in r]
     if activity_results:
-        print(f"\nTask 4 — Chromatin Activity (peak vs nonpeak classification)")
+        print("\nTask 4 — Chromatin Activity (peak vs nonpeak classification)")
         cols = ["pearson_peaks", "spearman_peaks", "pearson_all", "spearman_all"]
         print(
             f"  {'Cell line':<12} {'AUROC':>8} {'AUPRC':>8} {'base':>8} "

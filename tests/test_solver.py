@@ -135,7 +135,6 @@ class TestSmoSolve:
     def test_train_api_smo(self):
         from gkmsvm import train_gkmsvm
 
-        rng = np.random.default_rng(42)
         pos = ["AAAAAAAAAAAAAAACCCCC"] * 10
         neg = ["TTTTTTTTTTTTTTTGGGGG"] * 10
 
@@ -194,7 +193,6 @@ class TestSmoSolve:
         """solver='auto' uses libsvm for small N."""
         from gkmsvm import train_gkmsvm
 
-        rng = np.random.default_rng(42)
         pos = ["ACGT" * 5] * 10
         neg = ["TGCA" * 5] * 10
 

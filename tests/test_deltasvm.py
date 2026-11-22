@@ -1,14 +1,12 @@
 """Tests for DeltaSVM linear k-mer scoring model."""
 
 import random
-import tempfile
 from itertools import combinations
-from pathlib import Path
 
 import numpy as np
 import pytest
 
-from gkmsvm.codec import one_hot_encode, reverse_complement
+from gkmsvm.codec import one_hot_encode
 from gkmsvm.deltasvm import DeltaSVM, _kmer_to_index, _index_to_kmer
 from gkmsvm.importers.deltasvm import load_deltasvm_model
 

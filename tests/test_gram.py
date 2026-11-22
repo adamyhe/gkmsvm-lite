@@ -3,7 +3,6 @@
 import numpy as np
 import pytest
 
-from gkmsvm.codec import one_hot_encode
 from gkmsvm.gram import compute_gram
 from gkmsvm.kernels.direct import DirectGkmKernel
 from gkmsvm.kernels.esttrunc import EstTruncGkmKernel

@@ -3,9 +3,8 @@
 import numpy as np
 import pytest
 
-from gkmsvm.codec import one_hot_encode
 from gkmsvm.importers.lsgkm import load_lsgkm_model
-from gkmsvm.serialization import load_model, save_lsgkm, save_npz
+from gkmsvm.serialization import load_model
 from gkmsvm.svm import GkmSVM
 
 
