@@ -115,7 +115,7 @@ def load_caqtl_data(work_dir: str, sv_len: int):
     h5_path = os.path.join(work_dir, "task_5_variant_effect_prediction/data.h5")
 
     if not os.path.exists(tsv_path) or not os.path.exists(h5_path):
-        print(f"Error: missing caQTL data files", file=sys.stderr)
+        print("Error: missing caQTL data files", file=sys.stderr)
         sys.exit(1)
 
     df = pd.read_csv(tsv_path, sep="\t")
@@ -244,7 +244,7 @@ def main():
                 model.cuda()
         else:
             download_training_data()
-            print(f"\n--- Loading training data ---")
+            print("\n--- Loading training data ---")
             pos_seqs, neg_seqs = load_training_data()
             model = train_model(
                 pos_seqs,
@@ -281,10 +281,10 @@ def main():
 
         download_dart_data(work_dir, tasks=("task_5",))
 
-    print(f"\n--- Loading caQTL data ---")
+    print("\n--- Loading caQTL data ---")
     df, a1_seqs, a2_seqs = load_caqtl_data(work_dir, sv_len)
 
-    print(f"\n--- Scoring caQTL variants (kernel VEP) ---")
+    print("\n--- Scoring caQTL variants (kernel VEP) ---")
     t0 = time.perf_counter()
     scores = score_vep(
         model, a1_seqs, a2_seqs, args.batch_size, args.device, verbose=args.verbose
@@ -295,7 +295,7 @@ def main():
     del a1_seqs, a2_seqs
     gc.collect()
 
-    print(f"\n--- caQTL Evaluation ---")
+    print("\n--- caQTL Evaluation ---")
     metrics = evaluate_caqtl(df, scores)
     print(f"  Variants: {metrics['n_sig']} sig, {metrics['n_ctrl']} ctrl")
     print(f"  AUROC:    {metrics['auroc']:.4f}")

@@ -100,7 +100,7 @@ def save_lsgkm(model, path: str | Path) -> None:
     n_neg = int((coefs <= 0).sum())
 
     lines = []
-    lines.append(f"svm_type c_svc")
+    lines.append("svm_type c_svc")
     lines.append(f"kernel_type {model.kernel_type}")
     lines.append(f"L {params['L']}")
     lines.append(f"k {params['k']}")
@@ -117,10 +117,10 @@ def save_lsgkm(model, path: str | Path) -> None:
     # rejects it), so write it only when RC is off
     if not params.get("include_rc", True):
         lines.append("norc 1")
-    lines.append(f"nr_class 2")
+    lines.append("nr_class 2")
     lines.append(f"total_sv {len(coefs)}")
     lines.append(f"rho {-model.bias}")
-    lines.append(f"label 1 -1")
+    lines.append("label 1 -1")
     lines.append(f"nr_sv {n_pos} {n_neg}")
     lines.append("SV")
 

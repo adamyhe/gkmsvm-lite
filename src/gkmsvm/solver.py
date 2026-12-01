@@ -365,7 +365,7 @@ def _smo_csolver(kernel, X, y, p, C, tol, max_iter, cache_size, verbose, lengths
         _ct.c_void_p,
     ]
 
-    n_iter = lib.csmo_solve(
+    lib.csmo_solve(
         n,
         N,
         y_np.ctypes.data_as(_ct.POINTER(_ct.c_double)),

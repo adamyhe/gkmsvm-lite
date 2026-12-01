@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 
 from gkmsvm.codec import one_hot_encode
-from gkmsvm.kernels.direct import DirectGkmKernel
 from gkmsvm.svm import GkmSVM
 
 

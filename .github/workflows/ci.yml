@@ -7,6 +7,17 @@ on:
     branches: [main]
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      # Pyflakes rules: undefined names, unused imports and variables
+      - name: Ruff
+        run: uvx ruff check --select F src tests benchmarks
+
   test:
     runs-on: ubuntu-latest
     strategy:

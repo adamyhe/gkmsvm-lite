@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
 
 from gkmsvm.importers import _open_auto, build_model, parse_header_value
 from gkmsvm.svm import GkmSVM

@@ -4,6 +4,8 @@ CPU, CUDA or Metal."""
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 
 from gkmsvm.backend import get_array_module
@@ -12,11 +14,13 @@ from gkmsvm.explain.common import (
     _explain_V,
     _inv_dx,
     _rbf_weights,
+    _rbf_weights_of,
     _sv_weights,
 )
-from gkmsvm.explain.cpu import _explain_index_cpu, _explain_lmer_cpu
+from gkmsvm.explain.cpu import _dense_V, _explain_index_cpu, _explain_lmer_cpu
 from gkmsvm.explain.cuda import _explain_lmer_gpu
 from gkmsvm.explain.metal import _explain_lmer_metal
+from gkmsvm.kernels.packed import PAD_WINDOW
 
 # Past lmer_index.MAX_NEIGHBORS, the l-mer path is taken when the SVs have at
 # least this many windows per neighbor: -t 0 l=11 k=7 without d (143,980 neighbors, 300 bp
@@ -26,6 +30,32 @@ _EXPLAIN_SV_WINDOWS_PER_NEIGHBOR = 6
 # Metal (an M4): the per-SV kernel (_explain_sv_metal) keeps up to about 2,900
 # such SVs (32 x 300 bp: 0.57 s vs 0.81 s at 2,000 SVs, 2.3 s vs 0.83 s at 8,000)
 _EXPLAIN_SV_WINDOWS_PER_NEIGHBOR_METAL = 12
+
+# RBF: building each row's V (_dense_V, one pass over the l-mer index) and
+# taking the V path, against summing an l-mer's index entries at every visit.
+# Per device (a, b, c, d): the per-row V saves visits * (a + b e) and costs
+# rows * 4^l * (c + d e) seconds, e the index entries per l-mer and visits
+# the batch's (query window, neighbor) pairs. Least-squares fit (CPU; it
+# picks the faster path in all 32 cases) and the threshold separating every
+# case (Metal, where the CPU builds V while the GPU runs the previous batch:
+# per-row V wins when visits * e > 17 * rows * 4^l) over 500-32,715 SVs of
+# the dsQTL -t 3 model, 19-300 bp, both modes; Apple M4, 10 threads
+# (benchmarks/dev/explain_dense_v.py). CUDA keeps the index path.
+_DENSE_V_COST = {
+    "cpu": (-0.22e-9, 0.65e-9, 0.66e-9, 0.11e-9),
+    "metal": (0.0, 1.0, 17.0, 0.0),
+}
+# Bytes of per-row V built at once (float64; float32 for Metal)
+_DENSE_V_BYTES = 512 * 2**20
+# None: by cost; True / False force it (benchmarks, tests)
+_DENSE_V = None
+# MLX, RBF: the starting ratio of Metal's SV-weight query speed to the CPU's
+# (_SplitQuery adapts it per batch); 3.3-4.6x on an M4 against 10 threads
+_METAL_QUERY_RATIO = 3.0
+# Batches before the first one-row Metal probe once _SplitQuery gives Metal
+# no rows; each probe that still waits doubles it, up to _SPLIT_PROBE_MAX
+_SPLIT_PROBE = 8
+_SPLIT_PROBE_MAX = 128
 
 
 def _explain_lmer(
@@ -53,7 +83,10 @@ def _explain_lmer(
     RBF models (gamma given) scale each SV by _rbf_scale of its kernel value
     with the query, so V depends on the query: each neighbor sums the
     per-query SV weights over the l-mer index's entries instead (about one
-    more index query per call). CuPy input runs in CUDA (_explain_lmer_cuda),
+    more index query per call), or, when the visits would read more entries
+    than one pass over the index costs (long queries, dense indexes:
+    _use_dense_V), each row's V is built in that pass (_dense_V) and the V
+    path runs with it (CPU and Metal). CuPy input runs in CUDA (_explain_lmer_cuda),
     NumPy on CPU, or in Metal with metal (MLX input arrives as NumPy).
     """
     import numba
@@ -112,65 +145,49 @@ def _explain_lmer(
         )
     seqlen = x.shape[-1]
     parts = []
-    # Metal: each batch's kernel runs while the CPU queries the next batch's SV
-    # weights (RBF) and packs it; its partials are folded after that
-    pending = None
+    # Metal: each batch's kernels run while the CPU queries the next batch's SV
+    # weights (RBF) and packs it; their partials are folded after that
+    pending = []
+    split = (
+        _SplitQuery(index)
+        if metal and index is not None and index.queries_on_device("mlx")
+        else None
+    )
     for _, packed_x, packed_x_rc, wx in _batches(base, x, lengths, batch_size, verbose):
         inv_dx = _inv_dx(base, packed_x, packed_x_rc)
         B_b, W = packed_x.shape
         n_split = max(1, min(W, -(-numba.get_num_threads() // B_b)))
-        # (on Metal too, the CPU query: exact in float64, and it runs while the
-        # GPU explains the previous batch; the Metal query alone is ~1.4x the
-        # CPU's on the dsQTL -t 3 model, M5, but would queue behind that kernel)
-        w = None
-        if index is not None:
-            w = _rbf_weights(index, packed_x, inv_dx, coef, inv_ds, gamma)
-        if metal:
-            job = _explain_lmer_metal(
-                packed_x,
-                inv_dx,
-                V,
-                index,
-                w,
-                masks,
-                levels,
-                table_a,
-                table_b,
-                l,
-                seqlen,
-                perturbation,
-                wx,
-                model._sv_cache,
-                defer=True,
-            )
-            if pending is not None:
-                parts.append(pending())
-            pending = job
-        elif index is None:
-            parts.append(
-                _explain_lmer_cpu(
-                    packed_x,
-                    inv_dx,
-                    V,
-                    masks,
-                    levels,
-                    table_a,
-                    table_b,
-                    l,
-                    seqlen,
-                    perturbation,
-                    n_split,
-                    wx,
-                )
-            )
+        jobs = []
+        if index is None:
+            jobs.append((slice(None), V, None))
         else:
-            parts.append(
-                _explain_index_cpu(
-                    packed_x,
-                    inv_dx,
-                    index.offsets,
-                    index.ids,
-                    np.ascontiguousarray(w),
+            if split is not None:
+                w = split.weights(packed_x, inv_dx, coef, inv_ds, gamma)
+            else:
+                w = _rbf_weights(index, packed_x, inv_dx, coef, inv_ds, gamma)
+            visits = int(np.count_nonzero(packed_x != PAD_WINDOW)) * len(masks)
+            if _use_dense_V(index, visits, B_b, l, metal):
+                # Rows in blocks of at most _DENSE_V_BYTES of V (float32 for
+                # Metal, built so: no conversion pass before the upload)
+                dtype = np.float32 if metal else np.float64
+                rows = max(1, _DENSE_V_BYTES // (np.dtype(dtype).itemsize * 4**l))
+                wT = np.ascontiguousarray(w.T)
+                for r0 in range(0, B_b, rows):
+                    r = slice(r0, min(B_b, r0 + rows))
+                    Vb = np.empty((r.stop - r0, 4**l), dtype=dtype)
+                    _dense_V(index.offsets, index.ids, index.vals, wT[:, r], Vb)
+                    jobs.append((r, Vb, None))
+            else:
+                jobs.append((slice(None), None, w))
+        for r, Vr, w in jobs:
+            wr = wx if wx.shape[0] == 1 else wx[r]
+            if metal:
+                job = _explain_lmer_metal(
+                    packed_x[r],
+                    inv_dx[r],
+                    Vr,
+                    index,
+                    w,
                     masks,
                     levels,
                     table_a,
@@ -178,13 +195,50 @@ def _explain_lmer(
                     l,
                     seqlen,
                     perturbation,
-                    n_split,
-                    wx,
-                    index.vals,
+                    wr,
+                    model._sv_cache,
+                    defer=True,
                 )
-            )
-    if pending is not None:
-        parts.append(pending())
+                parts.extend(f() for f in pending)
+                pending = [job]
+            elif Vr is not None:
+                parts.append(
+                    _explain_lmer_cpu(
+                        packed_x[r],
+                        inv_dx[r],
+                        Vr if Vr.ndim == 2 else Vr[None],
+                        masks,
+                        levels,
+                        table_a,
+                        table_b,
+                        l,
+                        seqlen,
+                        perturbation,
+                        n_split,
+                        wr,
+                    )
+                )
+            else:
+                parts.append(
+                    _explain_index_cpu(
+                        packed_x,
+                        inv_dx,
+                        index.offsets,
+                        index.ids,
+                        np.ascontiguousarray(w),
+                        masks,
+                        levels,
+                        table_a,
+                        table_b,
+                        l,
+                        seqlen,
+                        perturbation,
+                        n_split,
+                        wx,
+                        index.vals,
+                    )
+                )
+    parts.extend(f() for f in pending)
     return np.concatenate(parts)
 
 
@@ -252,3 +306,76 @@ def _explain_lmer_cuda(
             vals,
         )
     return out
+
+
+class _SplitQuery:
+    """The SV-weight query of each batch of RBF rows (MLX), split between Metal
+    and the CPU: the first rows go to Metal (LmerIndex.pairwise_metal,
+    started first, so it runs behind the previous batch's explain kernel) and
+    the rest are queried on the CPU meanwhile. Both are exact (float64 on the
+    CPU, int32 counts combined in float64). The Metal share follows the
+    measured speeds: when the CPU waits for Metal, the GPU's time for its rows
+    (including the explain kernel queued ahead of them) sets the ratio;
+    when it doesn't, the GPU was faster than assumed and its share grows.
+
+    When the explain kernel keeps the GPU busy (perturbation on short
+    queries through the index sums), the share falls to one row, and once
+    the CPU still waits for that row Metal gets none: even one Metal row makes the CPU wait for the previous
+    batch's kernel before launching the next, leaving the GPU idle while the
+    host combines, weighs and uploads (2000 x 51 bp perturbation on an M5,
+    dsQTL -t 3: 5.23 s with a one-row floor, 4.94 s with the CPU query
+    alone). After _SPLIT_PROBE such batches one row goes to Metal again to
+    re-measure, the interval doubling while probes still wait (each costs
+    that idle gap once)."""
+
+    def __init__(self, index):
+        self.index = index
+        self.ratio = _METAL_QUERY_RATIO  # Metal rows per CPU row in equal time
+        self.cpu_only = 0  # consecutive batches queried on the CPU alone
+        self.probe = _SPLIT_PROBE  # CPU-only batches before the next probe
+
+    def weights(self, packed_x, inv_dx, coef, inv_ds, gamma):
+        B = len(packed_x)
+        g = min(B, round(B * self.ratio / (1 + self.ratio)))
+        if g == 0:
+            self.cpu_only += 1
+            if self.cpu_only < self.probe:
+                k_raw = self.index.pairwise(np.ascontiguousarray(packed_x))
+                return _rbf_weights_of(k_raw, inv_dx, coef, inv_ds, gamma)
+            g = 1  # probe
+        self.ratio_was_zero = self.ratio == 0.0
+        self.cpu_only = 0
+        finish = self.index.pairwise_metal(packed_x[:g])
+        t0 = time.perf_counter()
+        k_cpu = self.index.pairwise(np.ascontiguousarray(packed_x[g:])) if g < B else None
+        t_cpu = time.perf_counter() - t0
+        k_gpu = finish()
+        t_wait = time.perf_counter() - t0 - t_cpu
+        if g < B:
+            cpu_row = t_cpu / (B - g)
+            if t_wait > 0.05 * t_cpu:
+                self.ratio = cpu_row / ((t_cpu + t_wait) / g)
+            else:
+                # Metal kept up with its g rows: at least g / (B - g)
+                self.ratio = max(self.ratio, g / (B - g)) * 1.25
+            self.ratio = min(max(self.ratio, 1e-3), 50.0)
+            if g == 1 and t_wait > 0.05 * t_cpu:
+                # Waited for a single row: the GPU is busy with explain kernels
+                if self.ratio_was_zero:
+                    self.probe = min(2 * self.probe, _SPLIT_PROBE_MAX)
+                self.ratio = 0.0
+            elif self.ratio > 0:
+                self.probe = _SPLIT_PROBE
+        k_raw = k_gpu if k_cpu is None else np.concatenate([k_gpu, k_cpu])
+        return _rbf_weights_of(k_raw, inv_dx, coef, inv_ds, gamma)
+
+
+def _use_dense_V(index, visits, rows, l, metal):
+    """Whether an RBF batch builds each row's V (_dense_V) and takes the V path
+    rather than summing the index entries at every neighbor visit
+    (_DENSE_V_COST)."""
+    if _DENSE_V is not None:
+        return _DENSE_V
+    e = len(index.ids) / (len(index.offsets) - 1)
+    a, b, c, d = _DENSE_V_COST["metal" if metal else "cpu"]
+    return visits * (a + b * e) > rows * 4**l * (c + d * e)

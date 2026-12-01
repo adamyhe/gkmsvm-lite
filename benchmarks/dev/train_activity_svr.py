@@ -324,7 +324,7 @@ def main():
 
         gc.collect()
 
-        print(f"\n  --- Test evaluation ---")
+        print("\n  --- Test evaluation ---")
         test_data = load_test_data(h5_path, cell_line, args.target_len)
         if test_data is None:
             print(f"  SKIP {cell_line}: no test data")
@@ -350,7 +350,7 @@ def main():
     has_cls = any("classification" in r for r in all_results)
 
     if has_reg:
-        print(f"\n  Regression (predicted vs actual log1p counts)")
+        print("\n  Regression (predicted vs actual log1p counts)")
         print(f"  {'Cell line':<12} {'Pearson':>8} {'Spearman':>8} {'MSE':>8} {'N':>8}")
         print(f"  {'-' * 12} {'-' * 8} {'-' * 8} {'-' * 8} {'-' * 8}")
         for r in all_results:
@@ -364,7 +364,7 @@ def main():
             )
 
     if has_cls:
-        print(f"\n  Classification (IDR peak vs nonpeak)")
+        print("\n  Classification (IDR peak vs nonpeak)")
         print(
             f"  {'Cell line':<12} {'AUROC':>8} {'AUPRC':>8} {'IDR':>8} {'Nonpeak':>8}"
         )

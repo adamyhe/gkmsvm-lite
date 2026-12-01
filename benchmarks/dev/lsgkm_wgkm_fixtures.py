@@ -67,7 +67,6 @@ from __future__ import annotations
 import argparse
 import gzip
 import random
-import shutil
 import subprocess
 import sys
 import tempfile

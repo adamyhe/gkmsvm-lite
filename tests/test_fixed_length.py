@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from gkmsvm.cli import main
-from gkmsvm.codec import center_crop, one_hot_encode
+from gkmsvm.codec import center_crop
 
 
 def _rand(rng, n):
