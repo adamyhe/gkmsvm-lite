@@ -407,6 +407,38 @@ class TestGPUGkmExplain:
             atol=1e-12,
         )
 
+    @pytest.mark.parametrize("mode", ["hypothetical", "perturbation"])
+    @pytest.mark.parametrize("kernel_type", ["gkmrbf", "wgkmrbf"])
+    def test_lmer_path_dense_V_matches_cpu(self, kernel_type, mode, monkeypatch):
+        """RBF on CUDA with each row's V built on the GPU (_dense_V_gpu, forced
+        on; window weights for wgkmrbf) equals the CPU, in blocks of 2 rows
+        over batches of 3, on queries of different lengths."""
+        from gkmsvm.explain import gkmexplain
+        from gkmsvm.explain import lmer as explain_lmer
+
+        if kernel_type == "gkmrbf":
+            params = {"L": 11, "k": 7, "d": 3, "gamma": 2.0}
+        else:
+            params = WEIGHTED_PARAMS
+        model = _make_model(40, 200, kernel_type, params, seed=6)
+        lengths = (300, 151, 300, 87, 240)
+        seqs = [s[:n] for s, n in zip(_make_seqs(5, 300, seed=40), lengths)]
+        cpu = gkmexplain(model, seqs, mode=mode)
+
+        calls = []
+        build = explain_lmer._dense_V_gpu
+        monkeypatch.setattr(
+            explain_lmer,
+            "_dense_V_gpu",
+            lambda *a: calls.append(a[-1].shape[1]) or build(*a),
+        )
+        monkeypatch.setattr(explain_lmer, "_DENSE_V", True)
+        monkeypatch.setattr(explain_lmer, "_DENSE_V_BYTES", 2 * 8 * 4 ** params["L"])
+        model.cuda()
+        got = cp.asnumpy(gkmexplain(model, seqs, mode=mode, batch_size=3))
+        assert calls == [2, 1, 2]  # batches of 3 and 2, in blocks of 2 rows
+        np.testing.assert_allclose(got, cpu, rtol=1e-9, atol=1e-12)
+
 
 # ---------------------------------------------------------------------------
 # Kernel pairwise (lower-level)
