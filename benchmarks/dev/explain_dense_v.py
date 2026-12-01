@@ -10,11 +10,12 @@ ways (and the auto pick) on random subsets of the GkmExplain paper's dsQTL
 query lengths, on CPU, MLX and CUDA, and checks they agree.
 
 At the end it refits `_DENSE_V_COST` from these cases, as the shipped
-constants were fit (Apple M4, 10 threads): per device the per-row V saves
-visits * (a + b e) and costs rows * 4^l * (c + d e), e the index entries per
-l-mer. CPU: least squares of t_index - t_dense on those four terms. Metal: the
-threshold k in visits * e > k * rows * 4^l with the fewest mispicks. CUDA (no
-shipped fit: None keeps the index path): both. It prints how many cases the
+constants were fit (CPU and Metal: Apple M4, 10 threads; CUDA: TITAN Xp):
+per device the per-row V saves visits * (a + b e) and costs
+rows * 4^l * (c + d e), e the index entries per l-mer. CPU: least squares of
+t_index - t_dense on those four terms. Metal: the threshold k in
+visits * e > k * rows * 4^l with the fewest mispicks. CUDA: both (the
+threshold shipped). It prints how many cases the
 shipped and refit constants mispick (a gap within 10% is a tie), and --output
 writes every case as TSV.
 

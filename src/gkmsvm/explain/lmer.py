@@ -40,13 +40,14 @@ _EXPLAIN_SV_WINDOWS_PER_NEIGHBOR_METAL = 12
 # case (Metal, where the CPU builds V while the GPU runs the previous batch:
 # per-row V wins when visits * e > 17 * rows * 4^l) over 500-32,715 SVs of
 # the dsQTL -t 3 model, 19-300 bp, both modes; Apple M4, 10 threads
-# (benchmarks/dev/explain_dense_v.py). CUDA builds V on the GPU
-# (cuda._dense_V_gpu) but has no fit yet, so None keeps it on the index path
-# unless forced; fit it with explain_dense_v.py --devices cuda.
+# (benchmarks/dev/explain_dense_v.py). CUDA, where the GPU builds V
+# (cuda._dense_V_gpu): the threshold separating all 32 cases on a TITAN Xp,
+# per-row V when visits * e > 1.44 * rows * 4^l (any k in 0.90-2.32 does;
+# least squares mispicked 4). None would keep a device on the index sums.
 _DENSE_V_COST = {
     "cpu": (-0.22e-9, 0.65e-9, 0.66e-9, 0.11e-9),
     "metal": (0.0, 1.0, 17.0, 0.0),
-    "cuda": None,
+    "cuda": (0.0, 1.0, 1.44, 0.0),
 }
 # Bytes of per-row V built at once (float64; float32 for Metal)
 _DENSE_V_BYTES = 512 * 2**20
