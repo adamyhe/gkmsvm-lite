@@ -416,8 +416,11 @@ class TestGPUGkmExplain:
         from gkmsvm.explain import gkmexplain
         from gkmsvm.explain import lmer as explain_lmer
 
+        # Perturbation visits d + 1 mismatches: at l=11 d=3 that is 31,714
+        # neighbors, past MAX_NEIGHBORS, so 40 SVs would take the per-SV
+        # kernel; l=10 d=2 has 3,676 and stays on the l-mer path
         if kernel_type == "gkmrbf":
-            params = {"L": 11, "k": 7, "d": 3, "gamma": 2.0}
+            params = {"L": 10, "k": 6, "d": 2, "gamma": 2.0}
         else:
             params = WEIGHTED_PARAMS
         model = _make_model(40, 200, kernel_type, params, seed=6)
