@@ -182,7 +182,9 @@ def _explain_gpu(
 # match's weight to all four bases (q) and subtracts it from u_k. Lanes flush
 # with float64 atomicAdd (CC >= 6.0), 4 per window position. With window
 # weights (-t 4/5), wx scales each query window and vals the index's entries
-# (V already holds the SV windows' weights).
+# (V already holds the SV windows' weights). V is read at b * v_row + v * v_col:
+# one V for every row (0, 1), or each row's own from _dense_V_gpu, stored
+# [4^l, B] (1, B).
 _EXPLAIN_LMER_GROUP = 16
 _EXPLAIN_LMER_BLOCK = 128
 _EXPLAIN_LMER_CUDA = r"""
@@ -198,7 +200,8 @@ void explain_lmer(
     const long long n_lmers, const double* __restrict__ table_a,
     const double* __restrict__ table_b, const int perturbation,
     double* __restrict__ out, const double* __restrict__ wx, const int wx_stride,
-    const unsigned char* __restrict__ vals, const int weighted
+    const unsigned char* __restrict__ vals, const int weighted,
+    const long long v_row, const long long v_col
 ) {
     const int b = blockIdx.z;
     const int lane = threadIdx.x % GROUP;
@@ -231,7 +234,7 @@ void explain_lmer(
                     wv = 0.0;
                     for (long long e = offsets[v]; e < offsets[v + 1]; e++) wv += wb[ids[e]];
                 } else {
-                    wv = V[v];
+                    wv = V[(long long)b * v_row + (long long)v * v_col];
                 }
                 if (weighted) wv *= wx[(long long)b * wx_stride + i];
                 my_a = wv * table_a[levels[t]];
@@ -297,7 +300,8 @@ def _explain_lmer_gpu(
     wx,
     vals,
 ):
-    """[B, 4, seqlen] on CUDA: _explain_lmer_cpu when V is given, else
+    """[B, 4, seqlen] on CUDA: _explain_lmer_cpu when V is given (the SVs'
+    [4^l], or each row's own [4^l, B] from _dense_V_gpu), else
     _explain_index_cpu with the CSR (offsets, ids) and SV weights w [B, S].
     wx: query window weights [B or 1, W] ([1, 0] when unweighted), vals: the
     entries' (None when unweighted)."""
@@ -310,6 +314,8 @@ def _explain_lmer_gpu(
     blocks = -(-W // per_block)
     n_slices, chunk = _launch_slices(n_masks, 256, blocks * _EXPLAIN_LMER_BLOCK, B)
     use_index = V is None
+    # V's row and l-mer strides (see _EXPLAIN_LMER_CUDA)
+    v_row, v_col = (1, B) if V is not None and V.ndim == 2 else (0, 1)
     dummy_f = cp.zeros(1, dtype=cp.float64)
     weighted = wx.shape[1] > 0
     wx_stride = W if weighted and len(wx) > 1 else 0
@@ -330,7 +336,7 @@ def _explain_lmer_gpu(
                 levels,
                 np.int32(n_masks),
                 np.int32(chunk),
-                dummy_f if use_index else V,
+                dummy_f if use_index else V.ravel()[b0 * v_row :],
                 offsets if use_index else cp.zeros(1, dtype=cp.int64),
                 ids if use_index else cp.zeros(1, dtype=cp.int32),
                 cp.ascontiguousarray(w[b0 : b0 + nb]) if use_index else dummy_f,
@@ -345,7 +351,72 @@ def _explain_lmer_gpu(
                 np.int32(wx_stride),
                 vals,
                 np.int32(weighted),
+                np.int64(v_row),
+                np.int64(v_col),
             ),
         )
     out *= inv_dx[:, None, None]
     return out
+
+
+# _dense_V on CUDA: VT[v, b] = sum over the l-mer index's entries e for v of
+# wT[ids[e], b] (times vals[e] with window weights), a thread per (v, b), b
+# fastest. A warp's threads share v's entries (no divergence over the CSR)
+# and read wT [S, B] and write VT [4^l, B] in consecutive addresses.
+_DENSE_V_BLOCK = 256
+_DENSE_V_CUDA = r"""
+extern "C" __global__
+void dense_v(
+    const long long* __restrict__ offsets, const int* __restrict__ ids,
+    const unsigned char* __restrict__ vals, const int weighted,
+    const double* __restrict__ wT, const int B, const long long n_lmers,
+    double* __restrict__ VT
+) {
+    const long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= n_lmers * B) return;
+    const long long v = g / B;
+    const int b = (int)(g - v * B);
+    double acc = 0.0;
+    for (long long e = offsets[v]; e < offsets[v + 1]; e++) {
+        const double x = wT[(long long)ids[e] * B + b];
+        acc += weighted ? x * (double)vals[e] : x;
+    }
+    VT[g] = acc;
+}
+"""
+
+
+@cache
+def _cupy_dense_v_kernel():
+    import cupy as cp
+
+    return cp.RawKernel(_DENSE_V_CUDA, "dense_v")
+
+
+def _dense_V_gpu(offsets, ids, vals, wT):
+    """Each row's V on CUDA, [4^l, B] float64 (read by _explain_lmer_gpu with
+    strides (1, B)): explain.cpu._dense_V from the l-mer index's CSR (offsets,
+    ids; vals the entries' window weights, None when unweighted) and the
+    per-query SV weights wT [S, B]."""
+    import cupy as cp
+
+    wT = cp.ascontiguousarray(wT, dtype=cp.float64)
+    B = wT.shape[1]
+    n_lmers = len(offsets) - 1
+    VT = cp.empty((n_lmers, B), dtype=cp.float64)
+    n = n_lmers * B
+    _cupy_dense_v_kernel()(
+        (-(-n // _DENSE_V_BLOCK),),
+        (_DENSE_V_BLOCK,),
+        (
+            offsets,
+            ids,
+            vals if vals is not None else cp.zeros(1, dtype=cp.uint8),
+            np.int32(vals is not None),
+            wT,
+            np.int32(B),
+            np.int64(n_lmers),
+            VT,
+        ),
+    )
+    return VT

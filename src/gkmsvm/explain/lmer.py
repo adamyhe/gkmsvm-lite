@@ -18,7 +18,7 @@ from gkmsvm.explain.common import (
     _sv_weights,
 )
 from gkmsvm.explain.cpu import _dense_V, _explain_index_cpu, _explain_lmer_cpu
-from gkmsvm.explain.cuda import _explain_lmer_gpu
+from gkmsvm.explain.cuda import _dense_V_gpu, _explain_lmer_gpu
 from gkmsvm.explain.metal import _explain_lmer_metal
 from gkmsvm.kernels.packed import PAD_WINDOW
 
@@ -40,10 +40,16 @@ _EXPLAIN_SV_WINDOWS_PER_NEIGHBOR_METAL = 12
 # case (Metal, where the CPU builds V while the GPU runs the previous batch:
 # per-row V wins when visits * e > 17 * rows * 4^l) over 500-32,715 SVs of
 # the dsQTL -t 3 model, 19-300 bp, both modes; Apple M4, 10 threads
-# (benchmarks/dev/explain_dense_v.py). CUDA keeps the index path.
+# (benchmarks/dev/explain_dense_v.py). CUDA, where the GPU builds V
+# (cuda._dense_V_gpu): the threshold separating all 32 cases on a TITAN Xp,
+# per-row V when visits * e > 1.44 * rows * 4^l (any k in 0.90-2.32 does;
+# least squares mispicked 4). On an RTX 5080 the best k is 0.33, but 1.44
+# costs 1.6% of the total over the 32 cases (0.33 is outside the TITAN Xp's
+# range). None would keep a device on the index sums.
 _DENSE_V_COST = {
     "cpu": (-0.22e-9, 0.65e-9, 0.66e-9, 0.11e-9),
     "metal": (0.0, 1.0, 17.0, 0.0),
+    "cuda": (0.0, 1.0, 1.44, 0.0),
 }
 # Bytes of per-row V built at once (float64; float32 for Metal)
 _DENSE_V_BYTES = 512 * 2**20
@@ -166,7 +172,7 @@ def _explain_lmer(
             else:
                 w = _rbf_weights(index, packed_x, inv_dx, coef, inv_ds, gamma)
             visits = int(np.count_nonzero(packed_x != PAD_WINDOW)) * len(masks)
-            if _use_dense_V(index, visits, B_b, l, metal):
+            if _use_dense_V(index, visits, B_b, l, "metal" if metal else "cpu"):
                 # Rows in blocks of at most _DENSE_V_BYTES of V (float32 for
                 # Metal, built so: no conversion pass before the upload)
                 dtype = np.float32 if metal else np.float64
@@ -260,7 +266,9 @@ def _explain_lmer_cuda(
     perturbation,
 ):
     """_explain_lmer's loop on CUDA (_explain_lmer_gpu); V, the masks and the
-    l-mer index's arrays are uploaded once and kept in the model's caches."""
+    l-mer index's arrays are uploaded once and kept in the model's caches.
+    RBF batches build each row's V on the GPU (_dense_V_gpu) when
+    _use_dense_V picks it, in blocks of at most _DENSE_V_BYTES."""
     import cupy as cp
 
     base = model.kernel.base
@@ -288,6 +296,31 @@ def _explain_lmer_cuda(
         w = None
         if index is not None:
             w = _rbf_weights(index, packed_x, inv_dx, coef_d, inv_ds_d, gamma)
+            B_b = len(packed_x)
+            visits = int(cp.count_nonzero(packed_x != PAD_WINDOW)) * len(masks)
+            if _use_dense_V(index, visits, B_b, l, "cuda"):
+                rows = max(1, _DENSE_V_BYTES // (8 * 4**l))
+                wT = cp.ascontiguousarray(w.T)
+                for r0 in range(0, B_b, rows):
+                    r = slice(r0, min(B_b, r0 + rows))
+                    out[b0 + r0 : b0 + r.stop] = _explain_lmer_gpu(
+                        packed_x[r],
+                        inv_dx[r],
+                        _dense_V_gpu(offsets, ids, vals, wT[:, r]),
+                        None,
+                        None,
+                        None,
+                        masks,
+                        levels,
+                        table_a,
+                        table_b,
+                        l,
+                        seqlen,
+                        perturbation,
+                        wx if wx.shape[0] == 1 else wx[r],
+                        vals,
+                    )
+                continue
         out[b0 : b0 + batch_size] = _explain_lmer_gpu(
             packed_x,
             inv_dx,
@@ -370,12 +403,15 @@ class _SplitQuery:
         return _rbf_weights_of(k_raw, inv_dx, coef, inv_ds, gamma)
 
 
-def _use_dense_V(index, visits, rows, l, metal):
+def _use_dense_V(index, visits, rows, l, device):
     """Whether an RBF batch builds each row's V (_dense_V) and takes the V path
     rather than summing the index entries at every neighbor visit
-    (_DENSE_V_COST)."""
+    (_DENSE_V_COST[device], device "cpu", "metal" or "cuda"; None: never)."""
     if _DENSE_V is not None:
         return _DENSE_V
+    cost = _DENSE_V_COST[device]
+    if cost is None:
+        return False
     e = len(index.ids) / (len(index.offsets) - 1)
-    a, b, c, d = _DENSE_V_COST["metal" if metal else "cpu"]
+    a, b, c, d = cost
     return visits * (a + b * e) > rows * 4**l * (c + d * e)
