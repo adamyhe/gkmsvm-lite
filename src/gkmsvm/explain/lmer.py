@@ -43,7 +43,9 @@ _EXPLAIN_SV_WINDOWS_PER_NEIGHBOR_METAL = 12
 # (benchmarks/dev/explain_dense_v.py). CUDA, where the GPU builds V
 # (cuda._dense_V_gpu): the threshold separating all 32 cases on a TITAN Xp,
 # per-row V when visits * e > 1.44 * rows * 4^l (any k in 0.90-2.32 does;
-# least squares mispicked 4). None would keep a device on the index sums.
+# least squares mispicked 4). On an RTX 5080 the best k is 0.33, but 1.44
+# costs 1.6% of the total over the 32 cases (0.33 is outside the TITAN Xp's
+# range). None would keep a device on the index sums.
 _DENSE_V_COST = {
     "cpu": (-0.22e-9, 0.65e-9, 0.66e-9, 0.11e-9),
     "metal": (0.0, 1.0, 17.0, 0.0),
