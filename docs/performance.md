@@ -6,7 +6,7 @@ Every kernel works on windows packed 2 bits per base into uint32 (`PackedGkmKern
 
 | Work | Path | Cost |
 |---|---|---|
-| Scoring `-t 0/1/2/4` (l <= 12, calls large enough to pay for the build) | Exact l-mer weight table (`lmer_table.py`): one lookup per window | Independent of the number of SVs once built |
+| Scoring `-t 0/1/2/4` (l <= 12, calls large enough to pay for the build) | Exact l-mer weight table via radix-4 Walsh-Hadamard transform (`lmer_table.py`, ~62 ms at l=11 on M4): one lookup per window | Independent of the number of SVs once built |
 | Scoring, ISM, mutation impact `-t 1-5` (d-cutoff, neighborhood <= 8,192 l-mers, or <= 32,768 for large SV sets) | Cached l-mer index over the SVs (`kernels/lmer_index.py`): each query window visits its d-mismatch neighborhood (CPU, CUDA, Metal) | Proportional to the matching (window, SV) pairs; nothing per SV |
 | Gram tiles and SMO columns `-t 1-5` (neighborhood <= 8,192) | l-mer index over the training set (Gram: not on MLX); a self-Gram row block computes only its columns from the diagonal on | One query row per SMO column |
 | Other scoring, Gram tiles, SMO columns (`-t 0`, MLX Grams) | Masked join (`kernels/masked.py`) when both sides have 16+ sequences, else brute force (XOR + popcount over all window pairs) | Masked join indexes one side per call (the forward columns only, probed with both strands of the rows, when the columns are larger) |
@@ -41,7 +41,7 @@ Earlier measurement, on a server with an NVIDIA Titan Xp (`benchmarks/timing_var
 | `to_deltasvm(query_norm=True)`, all 4^10 10-mers | CPU | ~1 h (est.) | 113 s | → 1631 MB |
 | | CUDA | | 43.7 s | → 1557 MB |
 
-There, the two variant methods cost the same: both were one index query on [ref; alt] against the SVs, followed by a different reduction. RBF mutation impact now runs one fused CPU pass per variant in which the alt row visits only the windows that differ from ref (`LmerIndex.impact`; 500 variants on CPU: 9.8 s -> 5.1 s), while kernel delta still scores [alt; ref] through the index, fused with the reduction over SVs (`LmerIndex.reduce`). `to_deltasvm` on an RBF model is a one-time conversion, because every one of the 1M l-mers still produces a full row of 32,715 kernel values; afterwards a `DeltaSVM` scores a variant with a few table lookups (28,309 variants in 0.03 s on CPU).
+There, the two variant methods cost the same: both were one index query on [ref; alt] against the SVs, followed by a different reduction. Both RBF mutation impact (`LmerIndex.impact`) and exact kernel delta (`LmerIndex.variant_delta`, across CPU, CUDA, and Metal) now run a single diff-window pass per variant where shared windows are queried once and differing windows per allele (~2× faster on 300 bp SNPs), while CUDA index scoring (`LmerIndex.reduce`) and two-pass CUDA ISM (`lmer_index_mutants_hits`/`reduce`) fuse reductions in-place over L2-sized scratch. `to_deltasvm` on an RBF model is a one-time conversion, because every one of the 1M l-mers still produces a full row of 32,715 kernel values; afterwards a `DeltaSVM` scores a variant with a few table lookups (28,309 variants in 0.03 s on CPU).
 
 Training the `-t 2` l=10 k=6 d=3 model on GM12878 DHSs (300 bp) with a 2,048-column SMO cache on the L40S: panel S3, `benchmarks/results/training_memory.tsv` (training time; peak host RSS of the process):
 
@@ -55,7 +55,7 @@ Training the `-t 2` l=10 k=6 d=3 model on GM12878 DHSs (300 bp) with a 2,048-col
 | 30,000 | 25.9 s | 77.0 s | 16.6 s | 1065 vs 7747 MB |
 | 43,768 | 48.4 s | 150 s | 34.6 s | 1324 vs 15519 MB |
 
-SMO and libsvm give the same models to the solvers' tolerance (SV counts within 5 of each other, held-out scores r >= 0.99999 against the exact model). With a cache smaller than N, SMO recomputes evicted columns, so it trades time for O(cache × N) memory. Nyström computes fewer kernel values but still builds a dense N × N approximate Gram, so it saves time, not memory, and its held-out scores drift from the exact model's as N grows (r = 0.93 at 43,768).
+SMO and libsvm give the same models to the solvers' tolerance (SV counts within 5 of each other, held-out scores r >= 0.99999 against the exact model). With a cache smaller than N, SMO recomputes evicted columns, so it trades time for O(cache × N) memory; the C SMO extension now stores cached columns in float32 (2× column capacity per RAM budget) and uses LIBSVM-style active-set shrinking. Note: the Nyström column in the table above reflects the earlier N × N approximate-Gram implementation; `solver="nystrom"` now solves linear SVM/SVR directly on the N × m Nyström features (O(N × m) memory, returning <= m landmark SVs).
 
 On an Apple M4 (CPU), `-t 3` SMO at N=1,000 takes 1.2 s and `-t 5` SMO at N=600 takes 1.4 s; both previously computed one column at a time through the one-hot path (80 s and 2.7 h). Biases and SV counts match the earlier code.
 

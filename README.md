@@ -54,10 +54,12 @@ Speed and memory against LS-GKM are in [docs/performance.md](docs/performance.md
 ```bash
 gkmsvm predict -m model.npz -i sequences.fa -o scores.tsv --device cuda
 gkmsvm train -p positive.fa -n negative.fa -o model.npz -l 11 -k 7 -d 3
+gkmsvm train -p positive.fa --dinuc-shuffle -x 5 -o cv.tsv   # 5-fold CV with shuffled negatives
+gkmsvm negatives -i peaks.bed --genome hg38.fa --method gc-matched -o neg.fa
 gkmsvm explain -m model.npz -i sequences.fa -o attr.npz -s seqs.npz
 gkmsvm ism -m model.npz -i sequences.fa -o ism.npz
-gkmsvm score-variants -m model.npz --ref ref.fa --alt alt.fa -o deltas.tsv
-gkmsvm to-deltasvm -m model.npz -o weights.txt
+gkmsvm score-variants -m model.npz -i variants.vcf.gz --genome hg38.fa -o deltas.tsv
+gkmsvm to-deltasvm -m model.npz -o weights.npz
 gkmsvm import -i model.txt.gz -f lsgkm -o model.npz
 ```
 
@@ -66,10 +68,11 @@ See [docs/cli.md](docs/cli.md) for full usage.
 ## Train a model
 
 ```python
-from gkmsvm import train_gkmsvm, train_gkmsvr
+from gkmsvm import train_gkmsvm, train_gkmsvr, cross_val_gkmsvm
 
-# Classification
+# Classification (explicit negatives, or "dinuc_shuffle" for dinucleotide-shuffled negatives)
 model = train_gkmsvm(pos_seqs, neg_seqs, l=11, k=7, d=3, C=1.0)
+cv = cross_val_gkmsvm(pos_seqs, neg_seqs, n_folds=5, l=11, k=7, d=3)
 
 # Regression (e.g., chromatin accessibility)
 model = train_gkmsvr(sequences, labels, l=11, k=7, d=3, epsilon=0.1)

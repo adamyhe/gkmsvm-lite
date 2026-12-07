@@ -76,6 +76,17 @@ impact = model.score_variants(ref_seqs, alt_seqs, method="gkmexplain")
 
 Both methods score ref and alt in the same calls. Ref and alt may differ in length (indels): pass lists, or padded arrays with `ref_lengths=` / `alt_lengths=`.
 
+To extract centered REF/ALT windows directly from a VCF (`.vcf`/`.vcf.gz`) or TSV (`chrom pos ref alt [name]`) and a reference genome FASTA:
+
+```python
+from gkmsvm import extract_variants
+
+ref_seqs, alt_seqs, kept = extract_variants(
+    "variants.vcf.gz", "hg38.fa", in_window=300, return_mask=True
+)
+deltas = model.score_variants(ref_seqs, alt_seqs)
+```
+
 ### DeltaSVM (linear approximation)
 
 DeltaSVM provides a faster but approximate variant effect score using pre-computed k-mer weights instead of full kernel evaluation:

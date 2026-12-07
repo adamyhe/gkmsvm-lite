@@ -100,7 +100,7 @@ from gkmsvm import train_gkmsvm
 
 model = train_gkmsvm(
     pos_seqs=["ACGTACGT...", ...],  # positive sequences (strings or arrays)
-    neg_seqs=["TGCATGCA...", ...],  # negative sequences
+    neg_seqs=["TGCATGCA...", ...],  # negative sequences, or "dinuc_shuffle"
     kernel_type="estimated",  # -t 2 (default), or "direct", "rbf", etc.
     l=11,
     k=7,
@@ -111,6 +111,31 @@ model = train_gkmsvm(
 
 # Score new sequences
 scores = model(x)  # positive = predicted positive class
+```
+
+For motif discovery without an explicit negative set, pass `neg_seqs="dinuc_shuffle"` (optionally with `n_shuffles=1`, seeded by `random_state`) to generate dinucleotide-shuffled negatives on the fly. For genomic peak classification or variant scoring, GC-matched genomic negatives (`generate_gc_matched_negatives`) are usually stronger:
+
+```python
+from gkmsvm import dinuc_shuffle, generate_gc_matched_negatives
+
+neg_shuf = dinuc_shuffle(pos_seqs, seed=42)
+neg_gc = generate_gc_matched_negatives(
+    "peaks.bed", "hg38.fa", in_window=300, exclude_loci="blacklist.bed", seed=42
+)
+```
+
+### Cross-validation
+
+K-fold cross-validation is available for both classification and regression (`cross_val_gkmsvm`, `cross_val_gkmsvr`). When `solver` resolves to `"libsvm"`, the N × N Gram matrix is computed once and sliced per fold. With `neg_seqs="dinuc_shuffle"`, each positive and its shuffled copy(s) are assigned to the same fold to prevent train/validation leakage.
+
+```python
+from gkmsvm import cross_val_gkmsvm, cross_val_gkmsvr
+
+cv = cross_val_gkmsvm(pos_seqs, neg_seqs, n_folds=5, l=11, k=7, d=3)
+print(cv["auroc"], cv["auprc"])
+
+cv_svr = cross_val_gkmsvr(sequences, labels, n_folds=5, l=11, k=7, d=3, epsilon=0.1)
+print(cv_svr["r"], cv_svr["rmse"])
 ```
 
 Input sequences can be DNA strings, pre-encoded `[N, 4, L]` one-hot arrays, or `[N, L]` uint8 base codes. Strings may contain N (scored as A on the forward strand, as LS-GKM does); other letters raise unless `allow_other_bases=True`, which reads them as N. Lists may mix lengths (LS-GKM trains on raw peaks that way) and the model keeps `sv_lengths`; a sequence shorter than `l` is an error. The ENCODE-style pipeline uses fixed windows instead (CLI `--genome`/`--length`, [CLI inputs](cli.md#inputs)).
@@ -142,8 +167,8 @@ predictions = model(x)  # [B, 1]
 Training needs kernel values between pairs of training sequences.
 
 - **Precomputed Gram + sklearn** (`solver="libsvm"`): computes the full N x N kernel matrix in host RAM (tiles on the training device) and passes it to scikit-learn's LIBSVM-backed `SVC(kernel="precomputed")`. Fast, but O(N^2) memory: ~800 MB at N=10K.
-- **Column-cached SMO** (`solver="smo"`): WSS3 working set selection with shrinking and an LRU cache of kernel columns in a C extension; memory is O(cache_size x N). When the l-mer index applies (a small mismatch neighborhood, e.g. d <= 3 with l <= 12, any kernel type) a column is one query of an l-mer index over the training set; otherwise columns are computed in batches through the masked join. With a cache smaller than N, evicted columns are recomputed, so it is slower than libsvm when the Gram fits.
-- **Nyström approximation** (`solver="nystrom"`): kernel values against `n_components` landmarks only (O(N m) instead of O(N^2)), then an approximate N x N Gram for sklearn. Saves time, not memory; the solution is approximate.
+- **Column-cached SMO** (`solver="smo"`): WSS3 working set selection with active-set shrinking (LIBSVM-style lazy gradient reconstruction) and a float32 LRU cache of kernel columns in a C extension; memory is O(cache_size x N) (4 bytes/entry). When the l-mer index applies (a small mismatch neighborhood, e.g. d <= 3 with l <= 12, any kernel type) a column is one query of an l-mer index over the training set; otherwise columns are computed in batches through the masked join. With a cache smaller than N, evicted columns are recomputed, so it is slower than libsvm when the Gram fits.
+- **Nyström approximation** (`solver="nystrom"`): computes kernel values against `n_components` landmarks only (`K_nm`, O(N m) memory and time), solves a linear SVM/SVR directly in the m-dimensional Nyström feature space (no N x N Gram), and projects weights back onto the <= m landmark support vectors. Saves both time and memory at large N; the solution is approximate.
 - **Auto** (`solver="auto"`, default): libsvm when the Gram and the run's other memory fit in available RAM (1.1 × N²×8 bytes + 2 GiB in 90% of it; and the Gram is under `max_gram_gb`), else SMO with a warning.
 
 ```python

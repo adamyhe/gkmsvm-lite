@@ -101,7 +101,7 @@ gkm-SVMs are not differentiable — autograd provides no value. The array operat
 
 CPU: NumPy arrays + Numba `@njit(parallel=True)` fused pairwise kernels.
 NVIDIA GPU: CuPy arrays (optional `[gpu]` extra) + CuPy RawKernel CUDA code. `model.cuda()` moves data to GPU.
-Apple GPU: MLX arrays (optional `[mlx]` extra) + custom Metal shaders via `mx.fast.metal_kernel`. `model.mlx()` moves data to Apple Silicon GPU. MLX arrays lack `.strides`, `.copy()`, and NumPy-style fancy indexing — an `_MlxShim` wrapper and `get_strides()` helper provide compatibility. Packing runs on the CPU and the packed windows move to the device; the Metal kernels do the pairwise work. Metal has no float64, so the masked join and the l-mer index count matches in int32 and combine them in float64 on the CPU; where the counts' scattered atomics lose to the CPU (dense indexes), MLX queries the index on CPU.
+Apple GPU: MLX arrays (optional `[mlx]` extra) + custom Metal shaders via `mx.fast.metal_kernel`. `model.mlx()` moves data to Apple Silicon GPU. MLX arrays lack `.strides`, `.copy()`, and NumPy-style fancy indexing — an `_MlxShim` wrapper and `get_strides()` helper provide compatibility. Packing runs on the CPU and the packed windows move to the device; the Metal kernels do the pairwise work. Metal has no float64, so the masked join and the l-mer index's `pairwise()` count matches in int32 and combine them in float64 on the CPU, while fused scoring, mutation impact and ISM accumulate in float32 on the GPU using 1,024-thread threadgroups.
 
 `device="auto"` uses CUDA only when `backend.cuda_available()` finds a GPU (CuPy also imports on CPU nodes and on GPU nodes with no GPU allocated), else MLX if installed, else CPU.
 
