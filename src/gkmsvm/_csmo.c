@@ -223,14 +223,12 @@ EXPORT int csmo_solve(
     double *G     = state + n;
     /* Upper bound of alpha[t]: Cp for positives, Cn for negatives (LS-GKM -w) */
 #define C_OF(t) (y[t] > 0 ? Cp : Cn)
-    /* Active-set permutation + LIBSVM-style G_bar lazy gradient reconstruction:
-     * active_idx[0..n_active-1] are active variables; active_idx[n_active..n-1]
-     * are shrunk. G is updated only on the active set; G_bar tracks the exact
-     * sum over UPPER-bound variables so unshrinking reconstructs inactive
-     * gradients by adding only FREE variables. */
+    /* Active-set permutation: active_idx[0..n_active-1] are active variables;
+     * active_idx[n_active..n-1] are shrunk. G is updated eagerly over all n
+     * variables (microseconds in C) so unshrinking requires zero kernel column
+     * recomputations (milliseconds each in gkm-SVM). */
     int *active_idx = (int *)malloc(n * sizeof(int));
     unsigned char *status = (unsigned char *)calloc(n, sizeof(unsigned char));
-    double *G_bar = (double *)calloc(n, sizeof(double));
     int n_active = n;
 
     for (int i = 0; i < n; i++) {
@@ -276,20 +274,6 @@ EXPORT int csmo_solve(
         if (i_best < 0 || (m_val - M_val) < tol) {
             gap = (i_best < 0) ? 0.0 : (m_val - M_val);
             if (unshrink_needed) {
-                /* Reconstruct gradients for inactive variables */
-                for (int k = n_active; k < n; k++) {
-                    int t = active_idx[k];
-                    G[t] = p[t] + G_bar[t];
-                }
-                for (int s = 0; s < n; s++) {
-                    if (status[s] != 1) continue;
-                    const float *K_col_s = cache_get(cache, s < N ? s : s - N);
-                    double as_ys = alpha[s] * y[s];
-                    for (int k = n_active; k < n; k++) {
-                        int t = active_idx[k];
-                        G[t] += y[t] * as_ys * (double)K_col_s[t < N ? t : t - N];
-                    }
-                }
                 n_active = n;
                 unshrink_needed = 0;
                 continue;
@@ -374,19 +358,6 @@ EXPORT int csmo_solve(
 
         if (j_best < 0) {
             if (unshrink_needed) {
-                for (int k = n_active; k < n; k++) {
-                    int t = active_idx[k];
-                    G[t] = p[t] + G_bar[t];
-                }
-                for (int s = 0; s < n; s++) {
-                    if (status[s] != 1) continue;
-                    const float *K_col_s = cache_get(cache, s < N ? s : s - N);
-                    double as_ys = alpha[s] * y[s];
-                    for (int k = n_active; k < n; k++) {
-                        int t = active_idx[k];
-                        G[t] += y[t] * as_ys * (double)K_col_s[t < N ? t : t - N];
-                    }
-                }
                 n_active = n;
                 unshrink_needed = 0;
                 continue;
@@ -430,52 +401,21 @@ EXPORT int csmo_solve(
         d_i = alpha[i] - old_i;
         d_j = alpha[j] - old_j;
 
-        /* Update G only on active set */
+        /* Update G eagerly on all variables (sequential, SIMD-friendly) so
+         * unshrinking never triggers extra kernel column cache misses. */
         double di_yi = d_i * y[i];
         double dj_yj = d_j * y[j];
-        for (int k = 0; k < n_active; k++) {
-            int t = active_idx[k];
-            int seq = t < N ? t : t - N;
-            G[t] += y[t] * (di_yi * (double)K_col_i[seq]
-                          + dj_yj * (double)K_col_j[seq]);
+        for (int t = 0; t < N; t++) {
+            G[t] += y[t] * (di_yi * (double)K_col_i[t]
+                          + dj_yj * (double)K_col_j[t]);
+        }
+        for (int t = N; t < n; t++) {
+            G[t] += y[t] * (di_yi * (double)K_col_i[t - N]
+                          + dj_yj * (double)K_col_j[t - N]);
         }
 
-        /* Maintain exact bound status and G_bar on UPPER-bound transitions */
-        int was_upper_i = (status[i] == 2);
-        int is_upper_i = (alpha[i] >= C_i);
-        status[i] = (alpha[i] <= 0.0) ? 0 : (is_upper_i ? 2 : 1);
-        if (was_upper_i != is_upper_i) {
-            double dcy = (is_upper_i ? C_i : -C_i) * y[i];
-            for (int t = 0; t < n; t++) {
-                G_bar[t] += y[t] * dcy * (double)K_col_i[t < N ? t : t - N];
-            }
-        }
-        int was_upper_j = (status[j] == 2);
-        int is_upper_j = (alpha[j] >= C_j);
-        status[j] = (alpha[j] <= 0.0) ? 0 : (is_upper_j ? 2 : 1);
-        if (was_upper_j != is_upper_j) {
-            double dcy = (is_upper_j ? C_j : -C_j) * y[j];
-            for (int t = 0; t < n; t++) {
-                G_bar[t] += y[t] * dcy * (double)K_col_j[t < N ? t : t - N];
-            }
-        }
-    }
-
-    /* If max_iter stopped while shrunk, reconstruct inactive gradients for bias */
-    if (n_active < n) {
-        for (int k = n_active; k < n; k++) {
-            int t = active_idx[k];
-            G[t] = p[t] + G_bar[t];
-        }
-        for (int s = 0; s < n; s++) {
-            if (status[s] != 1) continue;
-            const float *K_col_s = cache_get(cache, s < N ? s : s - N);
-            double as_ys = alpha[s] * y[s];
-            for (int k = n_active; k < n; k++) {
-                int t = active_idx[k];
-                G[t] += y[t] * as_ys * (double)K_col_s[t < N ? t : t - N];
-            }
-        }
+        status[i] = (alpha[i] <= 0.0) ? 0 : (alpha[i] >= C_i ? 2 : 1);
+        status[j] = (alpha[j] <= 0.0) ? 0 : (alpha[j] >= C_j ? 2 : 1);
     }
 
     if (verbose) {
@@ -515,7 +455,6 @@ EXPORT int csmo_solve(
     cache_destroy(cache);
     free(active_idx);
     free(status);
-    free(G_bar);
 
     return iteration;
 #undef C_OF

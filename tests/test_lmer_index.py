@@ -253,3 +253,25 @@ def test_variant_delta_matches_full_score(kernel_type, params, include_rc):
     expected_indel = np.asarray(model(alt_list)) - np.asarray(model(ref_list))
     got_indel = np.asarray(model.score_variants(ref_list, alt_list, method="kernel"))
     np.testing.assert_allclose(got_indel, expected_indel, rtol=1e-11, atol=1e-12)
+
+
+def test_score_variants_empty_and_uniform_short():
+    """score_variants(method='kernel') handles empty batches and uniform L < l."""
+    rng = np.random.default_rng(13)
+    sv = _onehot(12, 20, rng)
+    model = GkmSVM(sv, rng.normal(size=12), 0.1, "gkm_esttrunc", {"L": 7, "k": 4, "d": 2})
+
+    for use_table in (False, True):
+        model.use_lmer_table = use_table
+        model.clear_caches()
+
+        empty = np.zeros((0, 4, 20), dtype=np.float32)
+        got_empty = np.asarray(model.score_variants(empty, empty, method="kernel"))
+        assert got_empty.shape == (0, 1)
+
+        with pytest.warns(UserWarning, match="shorter than l"):
+            got_short = np.asarray(
+                model.score_variants(["ACGT", "TGCA"], ["AGGT", "TCCA"], method="kernel")
+            )
+        assert got_short.shape == (2, 1)
+        assert np.isnan(got_short).all()

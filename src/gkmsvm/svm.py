@@ -646,6 +646,10 @@ class GkmSVM(DeviceModel):
                 ref, alt, ref_lengths, alt_lengths
             )
             n, L = ref.shape[0], ref.shape[-1]
+            if n == 0:
+                return get_array_module(self.coefficients).empty(
+                    (0, 1), dtype=float_dtype(self.coefficients)
+                )
             base = self.kernel.base
             short = None
             if ref_lengths is not None or alt_lengths is not None:
@@ -655,6 +659,11 @@ class GkmSVM(DeviceModel):
                     short = short.reshape(2, -1).any(axis=0)
                     if short.all():
                         return _nan_rows(np.zeros((n, 1)), short)
+            elif L < base.l:
+                short = _short_rows(
+                    np.full(n, L, dtype=np.int64), base.l, "variant scores"
+                )
+                return _nan_rows(np.zeros((n, 1)), short)
             W = max(L - base.l + 1, 0)
             per_variant = (
                 W + min(base.l, W)

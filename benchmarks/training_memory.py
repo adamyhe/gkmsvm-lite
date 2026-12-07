@@ -324,8 +324,8 @@ def main():
                 "threads": lite_threads if args.device == "cpu" else None,
                 "lsgkm_cache_mb": cache,
             }
-            # Both build a dense N x N (approximate, for Nystrom) Gram in host RAM
-            if solver in ("libsvm", "nystrom") and not _gram_fits_on_cpu(N):
+            # Only libsvm builds a dense N x N Gram in host RAM (nystrom is O(N*m))
+            if solver == "libsvm" and not _gram_fits_on_cpu(N):
                 rows.append(
                     {**row, "status": "skipped", "wall_s": None, "peak_rss_mb": None,
                      "peak_footprint_mb": None}
