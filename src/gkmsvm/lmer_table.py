@@ -95,26 +95,62 @@ def _apply_radial_spectrum(fv, hat):
         fv[z] *= hat[r]
 
 
+@njit(parallel=True, cache=True)
+def _zero_array(a):
+    """Zero a float64 array in parallel (first-touch across threads)."""
+    for i in prange(a.shape[0]):
+        a[i] = 0.0
+
+
+@njit(cache=True)
+def _accum_unweighted(V, packed, coef, n):
+    """Accumulate V[k] += coef[s] for each valid packed window k < n."""
+    S, W = packed.shape
+    lim = np.uint32(n)
+    for s in range(S):
+        c = coef[s]
+        for i in range(W):
+            k = packed[s, i]
+            if k < lim:
+                V[k] += c
+
+
+@njit(cache=True)
+def _accum_weighted(V, packed, coef, wx, n):
+    """Accumulate V[k] += coef[s] * wx[row, i] for each valid packed window k < n."""
+    S, W = packed.shape
+    lim = np.uint32(n)
+    w_multi = wx.shape[0] > 1
+    for s in range(S):
+        c = coef[s]
+        wr = s if w_multi else 0
+        for i in range(W):
+            k = packed[s, i]
+            if k < lim:
+                V[k] += c * wx[wr, i]
+
+
 def sv_lmer_weights(kernel, sv_packed, sv_rc_packed, sv_weights) -> np.ndarray:
     """V [4^l] float64: V[v] = sum_sv c_sv (window-weighted occurrences of l-mer v
     in the SV's forward windows and, with sv_rc_packed, its RC ones), from
     packed SV windows on CPU and sv_weights [S] c_sv."""
     n = 4**kernel.l
-    coef = np.asarray(sv_weights, dtype=np.float64)[:, None]
+    coef = np.ascontiguousarray(sv_weights, dtype=np.float64)
     # Window weights follow each SV's own windows; an RC window carries the
     # weight of the forward window it came from (row_weights, rc=True). PAD
-    # (past a shorter SV's windows) is left out.
+    # (past a shorter SV's windows) is left out (k >= n).
+    V = np.empty(n, dtype=np.float64)
+    _zero_array(V)
     blocks = [(sv_packed, False)] + (
         [(sv_rc_packed, True)] if sv_rc_packed is not None else []
     )
-    V = np.zeros(n)
     for packed, rc in blocks:
+        packed = np.ascontiguousarray(packed, dtype=np.uint32)
         w = kernel.row_weights(packed, rc=rc)
-        wt = coef if w is None else coef * w.astype(np.float64)
-        keys = packed.ravel().astype(np.int64)
-        wt = np.broadcast_to(wt, packed.shape).ravel()
-        keep = keys < n
-        V += np.bincount(keys[keep], weights=wt[keep], minlength=n)
+        if w is None:
+            _accum_unweighted(V, packed, coef, n)
+        else:
+            _accum_weighted(V, packed, coef, np.ascontiguousarray(w, dtype=np.uint8), n)
     return V
 
 
