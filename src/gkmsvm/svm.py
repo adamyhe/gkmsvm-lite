@@ -468,13 +468,13 @@ class GkmSVM(DeviceModel):
         return _nan_rows(self._score_unbatched(self._match_device(x), lengths), short)
 
     # "auto" builds the l-mer table when a call's estimated cost without it
-    # exceeds the build's (_plan_lmer_table). Building via two in-place radix-4
-    # WHTs costs ~1.5e-8 s per l-mer on CPU (~0.015 s at l=10, ~0.06 s at l=11,
-    # ~0.25 s at l=12, independent of d and SV count; CUDA and MLX build it on
-    # CPU too). Without it, each (query window, neighbor) pair costs ~a + b e
-    # seconds through the l-mer index, e the indexed SV windows (fwd + RC) per
-    # l-mer.
-    _LMER_TABLE_BUILD_S = 1.5e-8
+    # exceeds the build's (_plan_lmer_table). Building via zero-copy Numba
+    # accumulation + two in-place radix-4 WHTs costs ~1.0e-8 s per l-mer on CPU
+    # (~25 ms at l=10, ~32-48 ms at l=11, ~92 ms at l=12 on a 9800X3D; ~1.5-2x
+    # on slower CPUs; CUDA and MLX build it on CPU too). Without it, each
+    # (query window, neighbor) pair costs ~a + b e seconds through the l-mer
+    # index, e the indexed SV windows (fwd + RC) per l-mer.
+    _LMER_TABLE_BUILD_S = 1.0e-8
     _LMER_QUERY_S = {"cpu": (0.135e-9, 0.15e-9), "cuda": (0.05e-9, 0.035e-9)}
 
     # Without the l-mer table or index, each kernel call pays a fixed per-SV

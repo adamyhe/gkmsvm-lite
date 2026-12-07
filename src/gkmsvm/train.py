@@ -963,8 +963,8 @@ def _fit_nystrom(
         clf = LinearSVR(
             C=C,
             epsilon=epsilon,
-            loss="epsilon_insensitive",
-            dual=True,
+            loss="squared_epsilon_insensitive",
+            dual=False,
             intercept_scaling=5.0,
             tol=min(tol, 1e-4),
             max_iter=lin_max_iter,
@@ -976,8 +976,8 @@ def _fit_nystrom(
         weights = None if pos_weight == 1.0 else {1: pos_weight}
         clf = LinearSVC(
             C=C,
-            loss="hinge",
-            dual=True,
+            loss="squared_hinge",
+            dual=False,
             intercept_scaling=5.0,
             class_weight=weights,
             tol=min(tol, 1e-4),

@@ -5,12 +5,33 @@ All notable changes to gkmsvm-lite are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- K-fold cross-validation (`cross_val_gkmsvm`, `cross_val_gkmsvr`, CLI `train -x` / `trainsvr -x`): stratified K-fold for classification and K-fold for SVR, computing the $N \times N$ Gram matrix once and slicing per fold for `solver="libsvm"`, and placing each positive together with its shuffled negatives when `neg_seqs="dinuc_shuffle"`.
+- Direct VCF/TSV variant extraction and scoring (`read_variants`, `extract_variants`, CLI `score-variants -i <vcf/tsv> --genome`), expanding multi-allelic VCF rows and handling SNPs and indels in centered windows.
+- Negative sequence generation (`dinuc_shuffle` via `dinuc-shuf`, `generate_gc_matched_negatives`, CLI `gkmsvm negatives`, and `neg_seqs="dinuc_shuffle"` / `train --dinuc-shuffle`).
+- Transparent gzip support for FASTA/BED/narrowPeak/VCF/TSV I/O (detected by magic bytes on read, `.gz` extension on write).
+- CLI and API parity: `set_num_threads` / `-T`/`--threads`, `--no-header` (`predict`, `deltasvm`, `score-variants`), `--mode` (`explain`), `--batch-size` (`ism`, `explain`, `score-variants`), `.npz` support in `to-deltasvm` / `deltasvm`, `--n-components`/`--tol`/`--max-iter`/`--max-gram-gb`/`--seed` on `train`/`trainsvr`, and Linux `aarch64` wheel builds.
+
 ### Changed
 
+- l-mer weight table (`lmer_table.py`): replaced mask marginals and `np.bincount` with zero-copy Numba SV accumulation (`sv_lmer_weights`) plus two in-place radix-4 Walsh–Hadamard passes and closed-form quaternary Krawtchouk eigenvalues. Applies to every mismatch-table non-RBF kernel with $l \le 12$ (including `-t 0` without `d` and `-t 1`), eliminates ~500 MB–1 GB of temporary allocations on large models, and speeds up builds 6–41× on a 9800X3D (16 threads, ENCFF579AOX SVs: $l=10$ 160 to 25 ms, $l=11$ 72k SVs 917 to 48 ms, $l=12$ 3,786 to 92 ms). Updated `_LMER_TABLE_BUILD_S` to `1.0e-8` s/l-mer.
+- CUDA l-mer index paths (`kernels/lmer_index_gpu.py`):
+  - Fused row reduction (`_REDUCE_CUDA`) eliminates `[B, S]` intermediates on CUDA scoring: dsQTL `-t 3` (32.7k SVs) `to_deltasvm` 6.02 to 2.67 s (2.26×) on an RTX 5080 with CuPy pool 4.38 GB to 393 MB (11.1× less VRAM); 2,000 × 300 bp scoring pool 2.34 GB to 393 MB.
+  - Two-pass L2-friendly CUDA ISM (`lmer_index_mutants_hits` + `lmer_index_mutants_reduce`, 256 threads) keeps resident blocks' `[5, S]` scratch in L2 and zeroes in-place: 5.4–5.7× faster on an RTX 5080 (dsQTL `-t 3` 128 × 300 bp: 17.72 to 3.18 s; ENCFF579AOX `-t 2` no-table: 18.10 to 3.20 s).
+- Exact kernel variant scoring (`score_variants(method="kernel")`): queries shared windows once and differing windows per allele (`LmerIndex.variant_delta` across CPU, CUDA, and Metal), ~2.0–2.3× faster on 300 bp SNPs (RTX 5080 `-t 3` 4,000 × 300 bp: 5.15 to 2.21 s; 28,309 × 19 bp dsQTL SNPs: 1.67 to 1.19 s; 9800X3D 16T 4,000 × 300 bp: 29.47 to 13.93 s).
+- C SMO (`_csmo.c`): stores cached kernel columns in float32 (2× column capacity per RAM budget, 39% lower peak RSS at $N=20\text{k}$ `cache=auto`), uses packed active-set shrinking with eager SIMD-friendly `G` updates (zero extra kernel column misses on unshrink, 1.04–1.21× faster on CPU and 1.02–1.07× on CUDA with $r = 1.000000$ vs exact `libsvm`), compiles with `-O3`, and adds MSVC compatibility.
+- Nyström training (`solver="nystrom"`): replaced the dense $N \times N$ approximate Gram with primal linear SVM/SVR (`LinearSVC(loss="squared_hinge", dual=False)` / `LinearSVR(loss="squared_epsilon_insensitive", dual=False)`) directly on the $N \times m$ Nyström features, projecting weights onto $\le m$ landmark SVs. On GM12878 300 bp (`-t 2 l=10 k=6 d=3`, RTX 5080, $N=40\text{k}$): 25.39 to 9.87 s (2.57× faster), peak RSS 13.9 to 2.69 GB (5.2× less RAM), 20,311 to 2,000 SVs, and $r_{\text{exact}}$ 0.934 to 0.942.
+- GkmExplain auto explain-table (`explain/table.py`, `explain/core.py`): switched to a visit-based cost rule (`windows × neighbors × _EXPLAIN_VISIT_S[device]`), 2.0–3.0× faster on perturbation mode when the table now triggers automatically, and shared `_explain_tables` on MLX models so cached tables survive device moves.
 - RBF GkmExplain (`-t 3`, `-t 5`, `-t 6`) on CPU and MLX: for long queries on dense l-mer indexes, each batch builds every row's l-mer weights in one pass over the index and takes the non-RBF l-mer path, instead of summing an l-mer's index entries at every neighbor visit. A fitted cost rule picks between the two per batch; short queries keep the old path. The dsQTL `-t 3` model, 64 × 300 bp on an M4: CPU hypothetical 1.2-1.4×, perturbation 2.4-3.1×; MLX 1.1-1.3× and 2.1-2.5×. Results agree with the old path to 2e-13 on CPU and 2e-7 on MLX.
 - CUDA: RBF GkmExplain builds the per-row l-mer weights above on the GPU, picked by its own fitted rule. The dsQTL `-t 3` model, 64 × 300 bp on a TITAN Xp: hypothetical 317 to 212 ms, perturbation 846 to 347 ms (over 19-300 bp queries: hypothetical 1.19-1.49× from 51 bp, perturbation 1.40-2.81×; short queries and small models keep the old path); on an RTX 5080, hypothetical 105 to 91 ms, perturbation 245 to 149 ms. Results agree with the old path to 4e-15.
 - MLX: the Metal l-mer index query (`pairwise()`: RBF GkmExplain's SV weights, SMO's first cache fill) launches at most 256 KB of counters at a time, so they stay in the caches: on the dsQTL `-t 3` model, 3.6 ms per 300 bp row against 9.1 ms (CPU, 10 threads: 11.9 ms).
 - MLX: RBF GkmExplain splits each batch's SV-weight query between Metal and the CPU, rebalanced per batch from the measured speeds, so the GPU no longer waits on the CPU's query. With the per-row V above, the dsQTL `-t 3` model, 200 × 300 bp on an M4: hypothetical 2.69 to 1.43 s, perturbation 7.27 to 1.75 s (CPU, 10 threads: 3.15 and 6.16 s).
+
+### Fixed
+
+- `save_lsgkm` / `save_npz` preserve `svm_type` (`epsilon_svr` omits `label`/`nr_sv` lines in LS-GKM format as required by `gkmpredict`), and `load_deltasvm_model` defaults to float64 with improved header detection.
+- `load_classic_model` discovers gzipped `*_svseq.fa.gz` alongside `*_svalpha.out.gz`.
 
 ## [0.2.2] - 2026-11-16
 

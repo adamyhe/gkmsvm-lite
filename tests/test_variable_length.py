@@ -582,9 +582,11 @@ def test_gkmtrain_solution_is_optimal_under_our_kernel(name):
 
 
 def test_nystrom_and_svr_on_mixed_lengths():
-    """Nyström with every sequence a landmark gives the exact Gram's model, and
-    SVR on mixed lengths equals sklearn's on per-pair kernel values."""
-    from sklearn.svm import SVR
+    """Nyström with every sequence a landmark matches primal squared-hinge
+    LinearSVC on exact per-pair mixed-length kernel features (and correlates
+    closely with exact LIBSVM), and SVR on mixed lengths equals sklearn's on
+    per-pair kernel values."""
+    from sklearn.svm import LinearSVC, SVR
 
     from gkmsvm.train import train_gkmsvm, train_gkmsvr
 
@@ -595,17 +597,28 @@ def test_nystrom_and_svr_on_mixed_lengths():
     nys = train_gkmsvm(pos, neg, solver="nystrom", n_components=60, **kw)
     assert nys.num_support_vectors <= 60
     q = _seqs(rng, 10, 12, 50)
-    np.testing.assert_allclose(np.asarray(nys(q)), np.asarray(exact(q)), atol=5e-3)
-
-    seqs, labels = pos + neg, rng.normal(size=60)
-    model = train_gkmsvr(seqs, labels, C=1.0, epsilon=0.1, **kw)
-    kernel = model.kernel
+    seqs = pos + neg
+    y = np.array([1] * len(pos) + [-1] * len(neg))
+    k_fn = exact.kernel
     gram = np.array(
-        [
-            [float(kernel.pairwise(_onehot(a), _onehot(b))[0, 0]) for b in seqs]
-            for a in seqs
-        ]
+        [[float(k_fn.pairwise(_onehot(a), _onehot(b))[0, 0]) for b in seqs] for a in seqs]
     )
+    k_q = np.array(
+        [[float(k_fn.pairwise(_onehot(a), _onehot(b))[0, 0]) for b in seqs] for a in q]
+    )
+    evals, U = np.linalg.eigh(gram)
+    valid = evals > max(1e-10, evals.max() * 1e-8)
+    M = U[:, valid] / np.sqrt(evals[valid])[None, :]
+    clf = LinearSVC(
+        C=1.0, loss="squared_hinge", dual=False, intercept_scaling=5.0, tol=1e-4, random_state=42
+    ).fit(gram @ M, y)
+    ref_nys = (k_q @ M) @ clf.coef_[0] + float(clf.intercept_[0])
+    got_nys = np.asarray(nys(q)).ravel()
+    np.testing.assert_allclose(got_nys, ref_nys, rtol=1e-10, atol=1e-10)
+    assert np.corrcoef(got_nys, np.asarray(exact(q)).ravel())[0, 1] > 0.95
+
+    labels = rng.normal(size=60)
+    model = train_gkmsvr(seqs, labels, C=1.0, epsilon=0.1, **kw)
     ref = SVR(C=1.0, epsilon=0.1, kernel="precomputed").fit(gram, labels)
     np.testing.assert_allclose(
         np.asarray(model(seqs)).ravel(), ref.predict(gram), rtol=1e-6, atol=1e-6
