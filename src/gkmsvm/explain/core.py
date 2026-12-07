@@ -151,6 +151,7 @@ def _gkmexplain(model, x, lengths, resolved, batch_size, verbose, metal=False):
     table_dev = "mlx" if metal else ("cpu" if xp is np else "cuda")
     A = _explain_table(
         model,
+        B,
         n_windows,
         dmax,
         table_dev,

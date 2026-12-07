@@ -678,6 +678,18 @@ def test_explain_table_auto_and_caching(monkeypatch):
     gkmexplain(rbf, x, mode="hypothetical")
     assert rbf._explain_tables == {}
 
+    # CUDA lookup floor: short sequences whose per-row l-mer visit cost is below
+    # the CPU table-lookup + transfer floor never trigger "auto", even at huge B
+    base = model.kernel.base
+    ta = np.ones(base.l + 1)
+    tb = np.ones(base.l + 1)
+    assert (
+        explain_table._explain_table(
+            model, 100_000, 100_000 * 23, 2, "cuda", ta, tb, False, None
+        )
+        is None
+    )
+
 
 _FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures"
 # (model, test FASTA, gkmexplain output prefix): -t 0 to -t 5, with

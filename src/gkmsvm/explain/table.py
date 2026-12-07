@@ -8,7 +8,8 @@ from numba import njit, prange
 
 from gkmsvm.backend import get_array_module
 from gkmsvm.explain.common import _batches, _explain_V, _inv_dx
-from gkmsvm.lmer_table import _wht4
+from gkmsvm.kernels.primitives import _popcount
+from gkmsvm.lmer_table import _krawtchouk_spectrum, _wht4
 
 # ---------------------------------------------------------------------------
 # Explain table: every window's attribution, precomputed for non-RBF kernels
@@ -21,24 +22,26 @@ from gkmsvm.lmer_table import _wht4
 #     A[u, d, k] = sum_v V[v] G_kd(u ^ v),   G_kd(z) = [z_k == d] t_d(m(z)),
 #
 # an XOR convolution over the 4^l l-mers. With the Walsh-Hadamard transform H
-# (H H = 4^l I), A[:, d, k] = H(H(V) H(G_kd)) / 4^l, and H(G_kd) is H(G_0d)
-# with digits 0 and k swapped, so a table costs 1 + 4 + 4l transforms. A query
-# window then reads its [4, l] row. Exact up to rounding; nothing per SV and
-# no neighbor cutoff, so -t 0 works too. RBF models have no table (their SV
-# weights depend on the query).
+# (H H = 4^l I), A[:, d, k] = H(H(V) H(G_kd)) / 4^l. G_kd factors across digit
+# k and the remaining l-1 digits, so H(G_kd)[z] / 4^l is closed-form via
+# quaternary Krawtchouk polynomials over l-1 digits times the 2-bit Walsh sign
+# chi_{z_k}(d) (O(l^2), no 4^l filter arrays or filter WHTs); a table costs
+# 1 + 4l transforms. A query window then reads its [4, l] row. Exact up to
+# rounding; nothing per SV and no neighbor cutoff, so -t 0 works too. RBF
+# models have no table (their SV weights depend on the query).
 
 # 4^12 x 4 x 12 float64 = 6.4 GB
 _EXPLAIN_TABLE_MAX_L = 12
 # Largest table "auto" builds: [4^11, 4, 11] float64 is 1.5 GB
 _EXPLAIN_TABLE_BYTES = 2 * 2**30
-# "auto" builds a table once a call's estimated non-table cost exceeds building
-# it: building costs ~1e-8 s per entry of 4^l x l (M5, 10 threads: 7.7e-9 at
-# l=10, 81 ms; 8.6e-9 at l=11, 0.40 s), against
-# (windows * neighbors) * _EXPLAIN_VISIT_S[device] through the l-mer path
-# (scales automatically with sequence length, perturbation's d+1 cutoff, and
-# -t 0's larger neighborhood).
-_EXPLAIN_TABLE_BUILD_S = 1e-8
+# "auto" builds a table once a call's estimated net saving over the l-mer path
+# exceeds building it: building costs ~1.2e-8 s per entry of 4^l x l (with the
+# closed-form Krawtchouk filter: ~1.48e-8 on a 9800X3D DDR5, ~6.3e-9 est. on an
+# M5; l=11 ~680 ms on 9800X3D), against (windows * neighbors) * _EXPLAIN_VISIT_S
+# minus the CPU table-lookup + host round-trip floor on CUDA (_EXPLAIN_TABLE_ROW_S).
+_EXPLAIN_TABLE_BUILD_S = 1.2e-8
 _EXPLAIN_VISIT_S = {"cpu": 1.6e-9, "cuda": 0.25e-9, "mlx": 0.5e-9}
+_EXPLAIN_TABLE_ROW_S = {"cpu": 0.0, "cuda": 8e-5, "mlx": 0.0}
 
 
 @njit(parallel=True, cache=True)
@@ -60,18 +63,40 @@ def _wht4_rows(a, l):
 
 
 @njit(parallel=True, cache=True)
-def _fill_products(fv, fg, l, out):
-    """out[z, d, k] = fv[z] * fg[d, z with digits 0 and k swapped] / 4^l."""
+def _fill_products(fv, hat_a, hat_b, l, out):
+    """out[z, d, k] = fv[z] * H(G_kd)[z] / 4^l using closed-form quaternary
+    Krawtchouk eigenvalues hat_a[r] (d=0) and hat_b[r] (d=1,2,3) over the l-1
+    digits other than k, times the 2-bit Walsh character chi_{z_k}(d)."""
     n = fv.shape[0]
     for z in prange(n):
-        z0 = z & 3
-        f = fv[z] / n
+        f = fv[z]
+        u = np.uint32(z)
+        r = _popcount(((u >> np.uint32(1)) | u) & np.uint32(0x55555555))
         for k in range(l):
-            sk = np.int64(2 * k)
-            zk = (z >> sk) & 3
-            w = (z & ~(np.int64(3) << sk) & ~np.int64(3)) | (z0 << sk) | zk
-            for d in range(4):
-                out[z, d, k] = f * fg[d, w]
+            zk = (u >> np.uint32(2 * k)) & np.uint32(3)
+            if zk == 0:
+                a_val = f * hat_a[r]
+                b_val = f * hat_b[r]
+                out[z, 0, k] = a_val
+                out[z, 1, k] = b_val
+                out[z, 2, k] = b_val
+                out[z, 3, k] = b_val
+            else:
+                a_val = f * hat_a[r - 1]
+                b_val = f * hat_b[r - 1]
+                out[z, 0, k] = a_val
+                if zk == 1:
+                    out[z, 1, k] = -b_val
+                    out[z, 2, k] = b_val
+                    out[z, 3, k] = -b_val
+                elif zk == 2:
+                    out[z, 1, k] = b_val
+                    out[z, 2, k] = -b_val
+                    out[z, 3, k] = -b_val
+                else:
+                    out[z, 1, k] = -b_val
+                    out[z, 2, k] = -b_val
+                    out[z, 3, k] = b_val
 
 
 def _build_explain_table(V, table_a, table_b, l):
@@ -80,20 +105,13 @@ def _build_explain_table(V, table_a, table_b, l):
     n = 4**l
     fv = V.astype(np.float64)  # copy
     _wht4(fv, l)
-    z = np.arange(n, dtype=np.int64)
-    m = np.zeros(n, dtype=np.int64)
-    for k in range(l):
-        m += ((z >> (2 * k)) & 3) != 0
-    z0 = z & 3
-    fg = np.empty((4, n))
-    for d in range(4):
-        fg[d] = np.where(z0 == d, (table_a if d == 0 else table_b)[m], 0.0)
-        _wht4(fg[d], l)
-    del z, m, z0
+    # _krawtchouk_spectrum divides by 4^(l-1); multiply by 1/4 for 1/4^l
+    hat_a = _krawtchouk_spectrum(table_a[:l], l - 1) * 0.25
+    hat_b = _krawtchouk_spectrum(table_b[1 : l + 1], l - 1) * 0.25
     # The 4l inverse transforms run together down A's rows
     A = np.empty((n, 4, l))
-    _fill_products(fv, fg, l, A)
-    del fv, fg
+    _fill_products(fv, hat_a, hat_b, l, A)
+    del fv
     _wht4_rows(A.reshape(n, 4 * l), l)
     return A
 
@@ -133,7 +151,7 @@ def _explain_table_cpu(packed_x, inv_dx, A, l, seqlen, perturbation, wx):
 
 
 def _explain_table(
-    model, n_windows, dmax, device, table_a, table_b, perturbation, gamma
+    model, n_rows, n_windows, dmax, device, table_a, table_b, perturbation, gamma
 ):
     """The cached explain table for this mode, built if model.use_explain_table
     calls for it, or None."""
@@ -149,8 +167,10 @@ def _explain_table(
         build_s = _EXPLAIN_TABLE_BUILD_S * 4**l * l
         visits = n_windows * neighbor_count(l, max(dmax, 0))
         visit_s = _EXPLAIN_VISIT_S.get(device, _EXPLAIN_VISIT_S["cpu"])
+        lookup_s = n_rows * _EXPLAIN_TABLE_ROW_S.get(device, 0.0)
         if use == "auto" and (
-            4**l * 4 * l * 8 > _EXPLAIN_TABLE_BYTES or visits * visit_s < build_s
+            4**l * 4 * l * 8 > _EXPLAIN_TABLE_BYTES
+            or visits * visit_s - lookup_s < build_s
         ):
             return None
         tables[perturbation] = _build_explain_table(
