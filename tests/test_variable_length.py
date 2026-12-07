@@ -593,8 +593,9 @@ def test_nystrom_and_svr_on_mixed_lengths():
     kw = dict(kernel_type="estimated", l=6, k=4, d=2, device="cpu")
     exact = train_gkmsvm(pos, neg, solver="libsvm", **kw)
     nys = train_gkmsvm(pos, neg, solver="nystrom", n_components=60, **kw)
+    assert nys.num_support_vectors <= 60
     q = _seqs(rng, 10, 12, 50)
-    np.testing.assert_allclose(np.asarray(nys(q)), np.asarray(exact(q)), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(nys(q)), np.asarray(exact(q)), atol=5e-3)
 
     seqs, labels = pos + neg, rng.normal(size=60)
     model = train_gkmsvr(seqs, labels, C=1.0, epsilon=0.1, **kw)

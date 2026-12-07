@@ -66,9 +66,15 @@ def load_classic_model(
     alpha_path = Path(alpha_path)
     if svseq_path is None:
         name = alpha_path.name
-        if not name.endswith("svalpha.out"):
+        base_name = name[:-3] if name.endswith(".gz") else name
+        if not base_name.endswith("svalpha.out"):
             raise ValueError(f"give svseq_path for {alpha_path}")
-        svseq_path = alpha_path.with_name(name[: -len("svalpha.out")] + "svseq.fa")
+        stem = base_name[: -len("svalpha.out")]
+        candidate = alpha_path.with_name(stem + "svseq.fa")
+        gz_candidate = alpha_path.with_name(stem + "svseq.fa.gz")
+        svseq_path = (
+            gz_candidate if not candidate.exists() and gz_candidate.exists() else candidate
+        )
     ids, coefficients = [], []
     with _open_auto(alpha_path) as f:
         for line in f:

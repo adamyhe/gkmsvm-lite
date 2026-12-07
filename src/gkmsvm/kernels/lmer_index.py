@@ -31,16 +31,19 @@ from gkmsvm.kernels.lmer_index_cpu import (
     _query_impact_cpu,
     _query_mutants_cpu,
     _query_reduce_cpu,
+    _query_variant_delta_cpu,
 )
 from gkmsvm.kernels.lmer_index_gpu import (
     _CUDA_SRC,
     _IMPACT_CUDA,
     _MUTANTS_CUDA,
+    _REDUCE_CUDA,
     _cuda_fn,
     _metal_impact,
     _metal_mutants,
     _metal_query,
     _metal_reduce,
+    _metal_variant_delta,
 )
 from gkmsvm.kernels.primitives import row_stride
 
@@ -117,9 +120,11 @@ def index_neighbors(kernel):
     return masks, table[levels]
 
 
-_MUTANTS_THREADS = 128
-# Fused mutation impact on CUDA (_IMPACT_CUDA): scratch per launch, 3 float64
-# rows of length S per variant (2 without RBF)
+_MUTANTS_THREADS = 256
+# Fused row reduction on CUDA (_REDUCE_CUDA): [rows, S] float64 scratch per chunk
+_REDUCE_SCRATCH_BYTES = 128 * 2**20
+# Fused mutation impact / variant delta on CUDA (_IMPACT_CUDA): scratch per
+# launch, 3 float64 rows of length S per variant (2 without RBF for impact)
 _IMPACT_SCRATCH_BYTES = 256 * 2**20
 # and (window, neighbor) items per launch, within the grid's 2^31 - 1 blocks
 _IMPACT_ITEMS = 2**32
@@ -221,6 +226,10 @@ class LmerIndex:
         in the fused Metal pass (as reduce_on_device)."""
         return dev in ("cpu", "cuda") or self.reduce_on_device(dev)
 
+    def variant_delta_on_device(self, dev: str) -> bool:
+        """Whether variant_delta() runs on dev's rows: CPU, CUDA, and MLX."""
+        return self.impact_on_device(dev)
+
     def queries_on_device(self, dev: str) -> bool:
         """Whether pairwise() queries on dev (CUDA, MLX) rather than on CPU: MLX
         queries on CPU above _METAL_MAX_LEVELS distinct weights."""
@@ -275,8 +284,11 @@ class LmerIndex:
         return self._pairwise_mlx(bx)
 
     def reduce_on_device(self, dev: str) -> bool:
-        """Whether reduce() runs on dev rather than needing CPU rows: MLX
-        (the fused Metal pass) when the index fits its int32 offsets."""
+        """Whether reduce() runs on dev rather than needing CPU rows: CUDA
+        (_REDUCE_CUDA), or MLX (the fused Metal pass) when the index fits its
+        int32 offsets."""
+        if dev == "cuda":
+            return True
         return dev == "mlx" and self.offsets[-1] < 2**31
 
     def reduce(self, bx, inv_dx, inv_ds, coef, gamma=np.nan):
@@ -284,14 +296,17 @@ class LmerIndex:
 
         f is exp(gamma (k - 1)) when gamma is given (RBF), else identity.
         The same as reducing pairwise(bx), without materializing it. CPU rows
-        give float64 NumPy; MLX rows (see reduce_on_device) float32 MLX.
+        give float64 NumPy, CUDA rows float64 CuPy, MLX rows float32 MLX.
         """
         import numba
 
         from gkmsvm.kernels.packed import device_of
 
-        if device_of(bx) == "mlx":
+        dev = device_of(bx)
+        if dev == "mlx":
             return self._reduce_mlx(bx, inv_dx, inv_ds, coef, gamma)
+        if dev == "cuda":
+            return self._reduce_cuda(bx, inv_dx, inv_ds, coef, gamma)
         bx = np.ascontiguousarray(bx)
         return _query_reduce_cpu(
             bx,
@@ -302,6 +317,33 @@ class LmerIndex:
             np.ascontiguousarray(coef, dtype=np.float64),
             float(gamma),
             max(1, min(bx.shape[0], 4 * numba.get_num_threads())),
+        )
+
+    def variant_delta(self, bx, inv_dr, inv_da, inv_ds, coef, gamma=np.nan):
+        """Exact kernel delta score(alt) - score(ref) [n] for rows
+        bx = [ref (n rows); alt (n rows)], querying shared windows once and
+        differing windows per allele. CPU: float64 NumPy, CUDA: float64 CuPy,
+        MLX: float32 MLX."""
+        import numba
+
+        from gkmsvm.kernels.packed import device_of
+
+        dev = device_of(bx)
+        if dev == "mlx":
+            return self._variant_delta_mlx(bx, inv_dr, inv_da, inv_ds, coef, gamma)
+        if dev == "cuda":
+            return self._variant_delta_cuda(bx, inv_dr, inv_da, inv_ds, coef, gamma)
+        bx = np.ascontiguousarray(bx)
+        return _query_variant_delta_cpu(
+            bx,
+            *self._csr,
+            self._wx(bx),
+            np.ascontiguousarray(inv_dr, dtype=np.float64),
+            np.ascontiguousarray(inv_da, dtype=np.float64),
+            np.ascontiguousarray(inv_ds, dtype=np.float64),
+            np.ascontiguousarray(coef, dtype=np.float64),
+            float(gamma),
+            max(1, min(bx.shape[0] // 2, 4 * numba.get_num_threads())),
         )
 
     def impact(self, bx, inv_dr, inv_ds, coef, gamma=np.nan):
@@ -410,6 +452,8 @@ class LmerIndex:
         offsets, ids, masks, weights, vals = self._arrays("cuda")
         bx = cp.ascontiguousarray(bx, dtype=cp.uint32)
         B, W = bx.shape
+        if B == 0:
+            return cp.empty((0, self.S), dtype=cp.float64)
         weighted = vals is not None
         wx_stride = 0
         if weighted:
@@ -447,6 +491,78 @@ class LmerIndex:
             )
         return out
 
+    def _reduce_cuda(self, bx, inv_dx, inv_ds, coef, gamma):
+        """reduce() on CUDA (_CUDA_SRC + _REDUCE_CUDA): float64 [B] on the device."""
+        import cupy as cp
+
+        offsets, ids, masks, weights, vals = self._arrays("cuda")
+        bx = cp.ascontiguousarray(bx, dtype=cp.uint32)
+        B, W = bx.shape
+        if B == 0:
+            return cp.empty(0, dtype=cp.float64)
+        S = self.S
+        weighted = vals is not None
+        wx_stride = 0
+        if weighted:
+            wx_np = np.ascontiguousarray(self.row_weights(bx))
+            wx = cp.asarray(wx_np)
+            wx_stride = row_stride(wx_np, W)
+        else:
+            wx = vals = cp.zeros(1, dtype=cp.uint8)
+        rbf = not np.isnan(gamma)
+        inv_dx_d, inv_ds_d, coef_d = (
+            cp.ascontiguousarray(cp.asarray(a, dtype=cp.float64))
+            for a in (inv_dx, inv_ds, coef)
+        )
+        rows = min(B, 65535, max(1, _REDUCE_SCRATCH_BYTES // (8 * S)))
+        buf = cp.zeros((rows, S), dtype=cp.float64)
+        out = cp.empty(B, dtype=cp.float64)
+        n_items = W * len(self.masks)
+        block = 256
+        query = _cuda_fn(_CUDA_SRC, "lmer_index_query")
+        reduce = _cuda_fn(_REDUCE_CUDA, "lmer_index_reduce_rows")
+        for b0 in range(0, B, rows):
+            nb = min(rows, B - b0)
+            if n_items > 0:
+                query(
+                    ((n_items + block - 1) // block, nb),
+                    (block,),
+                    (
+                        bx[b0 : b0 + nb],
+                        np.int32(W),
+                        np.int64(n_items),
+                        offsets,
+                        ids,
+                        masks,
+                        weights,
+                        np.int32(len(self.masks)),
+                        np.int64(self.n_lmers),
+                        np.int32(S),
+                        buf,
+                        wx[b0:] if wx_stride else wx,
+                        np.int32(wx_stride),
+                        vals,
+                        np.int32(weighted),
+                        np.int64(-1),
+                    ),
+                )
+            reduce(
+                (nb,),
+                (block,),
+                (
+                    np.int32(S),
+                    inv_dx_d[b0 : b0 + nb],
+                    inv_ds_d,
+                    coef_d,
+                    np.int32(rbf),
+                    np.float64(gamma if rbf else 0.0),
+                    np.float64(np.exp(-gamma) if rbf else 1.0),
+                    buf,
+                    out[b0 : b0 + nb],
+                ),
+            )
+        return out
+
     def _impact_cuda(self, bx, inv_dr, inv_ds, coef, gamma):
         """impact() on CUDA (_IMPACT_CUDA): float64 [n] on the device."""
         import cupy as cp
@@ -454,6 +570,8 @@ class LmerIndex:
         offsets, ids, masks, weights, vals = self._arrays("cuda")
         bx = cp.ascontiguousarray(bx, dtype=cp.uint32)
         n, W = bx.shape[0] // 2, bx.shape[1]
+        if n == 0:
+            return cp.empty(0, dtype=cp.float64)
         S = self.S
         weighted = vals is not None
         if vals is None:
@@ -520,6 +638,7 @@ class LmerIndex:
                         np.int64(self.n_lmers),
                         np.int32(S),
                         np.int32(weighted),
+                        np.int32(1),  # use_bits
                         s0,
                         s1,
                         s2,
@@ -537,6 +656,106 @@ class LmerIndex:
                     np.int32(rbf),
                     np.float64(gamma if rbf else 0.0),
                     np.float64(np.exp(-gamma) if rbf else 0.0),
+                    s0,
+                    s1,
+                    s2,
+                    out[b0 : b0 + nb],
+                ),
+            )
+        return out
+
+    def _variant_delta_cuda(self, bx, inv_dr, inv_da, inv_ds, coef, gamma):
+        """variant_delta() on CUDA (_IMPACT_CUDA): float64 [n] on the device."""
+        import cupy as cp
+
+        offsets, ids, masks, weights, vals = self._arrays("cuda")
+        bx = cp.ascontiguousarray(bx, dtype=cp.uint32)
+        n, W = bx.shape[0] // 2, bx.shape[1]
+        if n == 0:
+            return cp.empty(0, dtype=cp.float64)
+        S = self.S
+        weighted = vals is not None
+        if vals is None:
+            vals = cp.zeros(1, dtype=cp.uint8)
+        wx_stride = 0
+        wxr = wxa = vals
+        if weighted:
+            wx_np = np.ascontiguousarray(self.row_weights(bx))
+            wx_stride = row_stride(wx_np, W)
+            wx = cp.asarray(wx_np)
+            wxr, wxa = (wx[:n], wx[n:]) if wx_stride else (wx, wx)
+        rbf = not np.isnan(gamma)
+        out = cp.empty(n, dtype=cp.float64)
+        rows = min(
+            n,
+            max(1, _IMPACT_SCRATCH_BYTES // (3 * 8 * S)),
+            max(1, _IMPACT_ITEMS // max(1, W * len(self.masks))),
+        )
+        s0 = cp.zeros((rows, S), dtype=cp.float64)
+        s1 = cp.zeros((rows, S), dtype=cp.float64)
+        s2 = cp.zeros((rows, S), dtype=cp.float64)
+        bits = cp.zeros(1, dtype=cp.uint32)
+        inv_dr, inv_da, inv_ds, coef = (
+            cp.ascontiguousarray(cp.asarray(a, dtype=cp.float64))
+            for a in (inv_dr, inv_da, inv_ds, coef)
+        )
+        hits = _cuda_fn(_IMPACT_CUDA, "lmer_index_impact_hits")
+        reduce = _cuda_fn(_IMPACT_CUDA, "lmer_index_vdelta_reduce")
+        block = 256
+        for b0 in range(0, n, rows):
+            nb = min(rows, n - b0)
+            r, a = bx[b0 : b0 + nb], bx[n + b0 : n + b0 + nb]
+            wr = wxr[b0 : b0 + nb] if wx_stride else wxr
+            wa = wxa[b0 : b0 + nb] if wx_stride else wxa
+            diff = r != a
+            if wx_stride:
+                diff |= wr != wa
+            for p, sel in enumerate((diff, ~diff)):
+                pairs = cp.flatnonzero(sel)
+                n_items = len(pairs) * len(self.masks)
+                if n_items == 0:
+                    continue
+                hits(
+                    ((n_items + block - 1) // block,),
+                    (block,),
+                    (
+                        pairs,
+                        np.int64(n_items),
+                        np.int32(p),
+                        r,
+                        a,
+                        np.int32(W),
+                        wr,
+                        wa,
+                        np.int32(wx_stride),
+                        offsets,
+                        ids,
+                        vals,
+                        masks,
+                        weights,
+                        np.int32(len(self.masks)),
+                        np.int64(self.n_lmers),
+                        np.int32(S),
+                        np.int32(weighted),
+                        np.int32(0),  # use_bits=0: accumulate all shared hits
+                        s0,
+                        s1,
+                        s2,
+                        bits,
+                    ),
+                )
+            reduce(
+                (nb,),
+                (block,),
+                (
+                    np.int32(S),
+                    inv_dr[b0 : b0 + nb],
+                    inv_da[b0 : b0 + nb],
+                    inv_ds,
+                    coef,
+                    np.int32(rbf),
+                    np.float64(gamma if rbf else 0.0),
+                    np.float64(np.exp(-gamma) if rbf else 1.0),
                     s0,
                     s1,
                     s2,
@@ -569,6 +788,8 @@ class LmerIndex:
         offsets, ids, masks, levels, vals = self._arrays("mlx")
         bx_np = np.ascontiguousarray(to_cpu(bx), dtype=np.uint32)
         B, W = bx_np.shape
+        if B == 0:
+            return lambda: np.zeros((0, self.S), dtype=np.float64)
         weighted = vals is not None
         query = _metal_query(weighted)
         if weighted:  # the query windows' weights (row_weights)
@@ -652,6 +873,8 @@ class LmerIndex:
             self._dev["mlx_weights"] = mx.array(self.weights.astype(np.float32))
         bx_np = np.ascontiguousarray(to_cpu(bx), dtype=np.uint32)
         B, W = bx_np.shape
+        if B == 0:
+            return mx.zeros(0, dtype=mx.float32)
         weighted = vals is not None
         wx_stride = 0
         # (a 1-element MLX input would be a constant, not a device pointer)
@@ -714,6 +937,8 @@ class LmerIndex:
             self._dev["mlx_weights"] = mx.array(self.weights.astype(np.float32))
         bx_np = np.ascontiguousarray(to_cpu(bx), dtype=np.uint32)
         n, W = bx_np.shape[0] // 2, bx_np.shape[1]
+        if n == 0:
+            return mx.zeros(0, dtype=mx.float32)
         weighted = vals is not None
         wx_stride = 0
         wxr = wxa = np.zeros(2, dtype=np.uint32)  # (see _reduce_mlx)
@@ -770,6 +995,76 @@ class LmerIndex:
             parts.append(out)
         return parts[0] if len(parts) == 1 else mx.concatenate(parts)
 
+    def _variant_delta_mlx(self, bx, inv_dr, inv_da, inv_ds, coef, gamma):
+        """variant_delta() in Metal (_METAL_VARIANT_DELTA): float32 [n] on the device."""
+        import mlx.core as mx
+
+        if not self.reduce_on_device("mlx"):
+            raise ValueError("l-mer index too large for the Metal kernel")
+        offsets, ids, masks, _, vals = self._arrays("mlx")
+        if "mlx_weights" not in self._dev:
+            self._dev["mlx_weights"] = mx.array(self.weights.astype(np.float32))
+        bx_np = np.ascontiguousarray(to_cpu(bx), dtype=np.uint32)
+        n, W = bx_np.shape[0] // 2, bx_np.shape[1]
+        if n == 0:
+            return mx.zeros(0, dtype=mx.float32)
+        weighted = vals is not None
+        wx_stride = 0
+        wxr = wxa = np.zeros(2, dtype=np.uint32)
+        if weighted:
+            wx_np = np.ascontiguousarray(self.row_weights(bx_np), dtype=np.uint32)
+            wx_stride = row_stride(wx_np, W)
+            wxr, wxa = (wx_np[:n], wx_np[n:]) if wx_stride else (wx_np, wx_np)
+        vals = mx.zeros(2, dtype=mx.uint32) if vals is None else vals
+        rbf = not np.isnan(gamma)
+        fparams = mx.array(
+            [float(gamma) if rbf else 0.0, float(np.exp(-gamma)) if rbf else 1.0],
+            dtype=mx.float32,
+        )
+
+        def f32(a):
+            return mx.array(np.ascontiguousarray(to_cpu(a), dtype=np.float32))
+
+        inv_dr, inv_da, inv_ds, coef = f32(inv_dr), f32(inv_da), f32(inv_ds), f32(coef)
+        rows = max(1, _METAL_REDUCE_ITEMS // max(1, W * len(self.masks)))
+        parts = []
+        for b0 in range(0, n, rows):
+            nb = min(rows, n - b0)
+            G = min(nb, _METAL_REDUCE_GROUPS)
+            params = [W, len(self.masks), self.S, self.n_lmers, nb, G]
+            params += [int(weighted), wx_stride, int(rbf)]
+
+            def rows_of(a, start, stride=W):
+                return mx.array(a[start : start + nb].ravel() if stride else a)
+
+            _, out = _metal_variant_delta()(
+                inputs=[
+                    rows_of(bx_np, b0),
+                    rows_of(bx_np, n + b0),
+                    rows_of(wxr, b0, wx_stride),
+                    rows_of(wxa, b0, wx_stride),
+                    offsets,
+                    ids,
+                    vals,
+                    masks,
+                    self._dev["mlx_weights"],
+                    inv_dr[b0 : b0 + nb],
+                    inv_da[b0 : b0 + nb],
+                    inv_ds,
+                    coef,
+                    mx.array(params, dtype=mx.int32),
+                    fparams,
+                ],
+                template=[],
+                grid=(G * _METAL_QUERY_THREADS, 1, 1),
+                threadgroup=(_METAL_QUERY_THREADS, 1, 1),
+                output_shapes=[(3 * G * self.S,), (nb,)],
+                output_dtypes=[mx.float32, mx.float32],
+                init_value=0,
+            )
+            parts.append(out)
+        return parts[0] if len(parts) == 1 else mx.concatenate(parts)
+
     def _mutants_gpu(
         self, old, new, ref, inv_dx, inv_dmut, inv_ds, coef, gamma, slot_wt
     ):
@@ -797,35 +1092,75 @@ class LmerIndex:
             def f64(a):
                 return cp.ascontiguousarray(cp.asarray(a, dtype=cp.float64))
 
-            arrays = (
-                cp.asarray(np.ascontiguousarray(old, dtype=np.uint32)),
-                cp.asarray(np.ascontiguousarray(new, dtype=np.uint32)),
-                f64(ref),
-                offsets,
-                ids,
-                vals,
-                masks,
-                weights,
-                f64(slot_wt),
-                f64(inv_dx),
-                f64(inv_dmut),
-                f64(inv_ds),
-                f64(coef),
+            old_d = cp.asarray(np.ascontiguousarray(old, dtype=np.uint32))
+            new_d = cp.asarray(np.ascontiguousarray(new, dtype=np.uint32))
+            ref_d = f64(ref)
+            slot_wt_d = f64(slot_wt)
+            inv_dx_d = f64(inv_dx)
+            inv_dmut_d = f64(inv_dmut)
+            inv_ds_d = f64(inv_ds)
+            coef_d = f64(coef)
+            per_launch = min(
+                per_launch, max(1, _IMPACT_ITEMS // max(1, 5 * l * len(self.masks)))
             )
             out = cp.empty(4 * n_items, dtype=cp.float64)
-            scratch = cp.empty(min(per_launch, n_items) * 5 * S, dtype=cp.float64)
+            scratch = cp.zeros(min(per_launch, n_items) * 5 * S, dtype=cp.float64)
+            hits = _cuda_fn(_MUTANTS_CUDA, "lmer_index_mutants_hits")
+            reduce = _cuda_fn(_MUTANTS_CUDA, "lmer_index_mutants_reduce")
+            block = _MUTANTS_THREADS
             for i0 in range(0, n_items, per_launch):
                 n = min(per_launch, n_items - i0)
-                scratch[: n * 5 * S] = 0
-                _cuda_fn(_MUTANTS_CUDA, "lmer_index_mutants")(
+                n_total = n * 5 * l * len(self.masks)
+                if n_total > 0:
+                    hits(
+                        ((n_total + block - 1) // block,),
+                        (block,),
+                        (
+                            old_d,
+                            new_d,
+                            offsets,
+                            ids,
+                            vals,
+                            masks,
+                            weights,
+                            slot_wt_d,
+                            inv_dx_d,
+                            inv_dmut_d,
+                            scratch,
+                            np.int64(i0),
+                            np.int32(n),
+                            np.int32(L),
+                            np.int32(B),
+                            np.int32(l),
+                            np.int32(S),
+                            np.int32(len(self.masks)),
+                            np.int64(self.n_lmers),
+                            np.int32(R),
+                            np.int32(weighted),
+                        ),
+                    )
+                reduce(
                     (n,),
-                    (_MUTANTS_THREADS,),
-                    arrays
-                    + (scratch, out, np.int64(i0))
-                    + tuple(np.int32(a) for a in ints[:5])
-                    + (np.int64(ints[5]),)
-                    + tuple(np.int32(a) for a in ints[6:])
-                    + tuple(np.float64(a) for a in floats),
+                    (block,),
+                    (
+                        old_d,
+                        new_d,
+                        ref_d,
+                        inv_dx_d,
+                        inv_dmut_d,
+                        inv_ds_d,
+                        coef_d,
+                        scratch,
+                        out,
+                        np.int64(i0),
+                        np.int32(L),
+                        np.int32(B),
+                        np.int32(l),
+                        np.int32(S),
+                        np.int32(rbf),
+                        np.float64(floats[0]),
+                        np.float64(floats[1]),
+                    ),
                 )
             return out.reshape(4, L, B)
         import mlx.core as mx

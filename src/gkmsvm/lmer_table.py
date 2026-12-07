@@ -14,22 +14,85 @@ the SV count.
 
 The table is built without touching window pairs. Let V[v] = sum of c_sv
 (times the window's weight) over every occurrence of l-mer v in an SV (and
-its RC). With the masked-join
-identity (kernels/masked.py) writing the pair weight as sum over masks S of
-c_S [u|S == v|S],
+its RC). Since the pair weight g(u, v) = table[m(u ^ v)] depends only on the
+2-bit Hamming weight m(u ^ v), w(u) = sum_v V[v] g(u ^ v) is a single XOR
+convolution over (Z_2)^(2l). With the radix-4 Walsh-Hadamard transform H
+(H H = 4^l I), H(g) is radial in the 2-bit Hamming weight and given in closed
+form by quaternary Krawtchouk polynomials (O(l^2)), so
 
-    w(u) = sum_v V[v] g(u, v) = sum_S c_S M_S(u|S)
+    w = H(H(V) * H(g) / 4^l)
 
-where M_S is V summed over the positions outside S, a marginal of V viewed as
-a 4 x ... x 4 tensor. The cost is O(#masks * 4^l), independent of the SVs.
+costs two in-place WHT passes over V (O(l 4^l), independent of SVs and d),
+and applies to every mismatch-table kernel with l <= MAX_TABLE_L (including
+-t 0 without d, -t 1, and d > 3).
 """
 
 from __future__ import annotations
 
+from math import comb
+
 import numpy as np
+from numba import njit, prange
+
+from gkmsvm.kernels.primitives import _popcount
 
 # 4^12 float64 = 128 MB; larger l falls back to the kernel path
 MAX_TABLE_L = 12
+
+
+@njit(parallel=True, cache=True)
+def _wht4(a, l):
+    """In-place unnormalized Walsh-Hadamard transform of a [4^l], one radix-4
+    pass per 2-bit digit."""
+    n = a.shape[0]
+    h = 1
+    for _ in range(l):
+        for j in prange(n // 4):
+            i = (j // h) * 4 * h + j % h
+            a0, a1, a2, a3 = a[i], a[i + h], a[i + 2 * h], a[i + 3 * h]
+            s01, d01, s23, d23 = a0 + a1, a0 - a1, a2 + a3, a2 - a3
+            a[i] = s01 + s23
+            a[i + h] = d01 + d23
+            a[i + 2 * h] = s01 - s23
+            a[i + 3 * h] = d01 - d23
+        h *= 4
+
+
+def _krawtchouk_spectrum(table: np.ndarray, l: int) -> np.ndarray:
+    """WHT eigenvalues hat_g[r] / 4^l (r = 0..l) of g(z) = table[m(z)].
+
+    For each 2-bit digit, summing the Walsh character chi_y(x) over x in
+    {1, 2, 3} gives +3 when y == 0 and -1 when y != 0, so the WHT of
+    [m(z) == m] at y depends only on r = m(y) and equals the quaternary
+    Krawtchouk polynomial sum_j (-1)^j 3^(m-j) C(r, j) C(l-r, m-j).
+    """
+    t = np.asarray(table, dtype=np.float64)
+    scale = 1.0 / (4**l)
+    hat = np.zeros(l + 1, dtype=np.float64)
+    for r in range(l + 1):
+        acc = 0.0
+        for m in range(min(l + 1, len(t))):
+            tm = float(t[m])
+            if tm == 0.0:
+                continue
+            km = 0.0
+            for j in range(max(0, m - (l - r)), min(m, r) + 1):
+                term = comb(r, j) * comb(l - r, m - j) * (3 ** (m - j))
+                km += -term if (j & 1) else term
+            acc += tm * km
+        hat[r] = acc * scale
+    return hat
+
+
+@njit(parallel=True, cache=True)
+def _apply_radial_spectrum(fv, hat):
+    """In-place multiply fv[z] *= hat[m(z)], where m(z) is the count of
+    non-zero 2-bit digits in z."""
+    n = fv.shape[0]
+    for z in prange(n):
+        u = np.uint32(z)
+        r = _popcount(((u >> np.uint32(1)) | u) & np.uint32(0x55555555))
+        fv[z] *= hat[r]
 
 
 def sv_lmer_weights(kernel, sv_packed, sv_rc_packed, sv_weights) -> np.ndarray:
@@ -56,43 +119,19 @@ def sv_lmer_weights(kernel, sv_packed, sv_rc_packed, sv_weights) -> np.ndarray:
 
 
 def build_lmer_table(kernel, sv_packed, sv_rc_packed, sv_weights) -> np.ndarray | None:
-    """Table w over all 4^l packed l-mers, or None if the kernel has no plan.
+    """Table w over all 4^l packed l-mers, or None if the kernel has no table.
 
     sv_packed, sv_rc_packed: [S, W] uint32 packed SV windows (forward and RC;
         sv_rc_packed is None when the kernel has no RC term).
     sv_weights: [S] c_sv as above.
     """
     l = kernel.l
-    if l > MAX_TABLE_L or not hasattr(kernel, "_join_plan"):
+    table = getattr(kernel, "_mismatch_table", None)
+    if l > MAX_TABLE_L or table is None:
         return None
-    plan = kernel._join_plan()
-    if plan is None:
-        return None
-
-    # Packed index = sum_k base_k 4^k, so in a C-order (4,)*l view axis a holds
-    # position l - 1 - a
-    V = sv_lmer_weights(kernel, sv_packed, sv_rc_packed, sv_weights).reshape((4,) * l)
-
-    def marginal(S):
-        keep = {l - 1 - int(p) for p in S}
-        drop = tuple(a for a in range(l) if a not in keep)
-        return V.sum(axis=drop, keepdims=True) if drop else V
-
-    # With RC, V is RC-symmetric, so the marginal on the mirrored mask
-    # {l-1-p} is the marginal on S read at rc(u). Masks whose mirror has the
-    # same coefficient then cost one marginal per pair: w = w_self + w_pair
-    # + rc(w_pair).
-    coefs = {
-        tuple(int(p) for p in S): coef for _, coef, positions in plan for S in positions
-    }
-    w = np.zeros_like(V)
-    w_pair = np.zeros_like(V)
-    for S, coef in coefs.items():
-        mirror = tuple(sorted(l - 1 - p for p in S))
-        if sv_rc_packed is None or coefs.get(mirror) != coef or mirror == S:
-            w += coef * marginal(S)
-        elif S < mirror:
-            w_pair += coef * marginal(S)
-    # rc(u): reverse the positions (axes) and complement every base (flip)
-    w += w_pair + np.flip(w_pair.transpose(tuple(range(l - 1, -1, -1))))
-    return w.ravel()
+    fv = sv_lmer_weights(kernel, sv_packed, sv_rc_packed, sv_weights)
+    hat = _krawtchouk_spectrum(table, l)
+    _wht4(fv, l)
+    _apply_radial_spectrum(fv, hat)
+    _wht4(fv, l)
+    return fv

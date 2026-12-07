@@ -602,3 +602,336 @@ def test_allow_other_bases(tmp_path):
         )
         out[name] = path.read_text()
     assert out["iupac"] == out["n"]
+
+
+class TestNewCLIFeatures:
+    def test_threads_and_no_header_and_batch_size(self, tmp_fasta, tmp_path):
+        pos = tmp_fasta("pos.fa", 16)
+        neg = tmp_fasta("neg.fa", 16)
+        model_path = str(tmp_path / "model.npz")
+        main(
+            [
+                "-T",
+                "2",
+                "train",
+                "-p",
+                pos,
+                "-n",
+                neg,
+                "-o",
+                model_path,
+                "-l",
+                "5",
+                "-k",
+                "3",
+                "-d",
+                "2",
+                "--solver",
+                "nystrom",
+                "--n-components",
+                "20",
+                "--tol",
+                "1e-3",
+                "--seed",
+                "12",
+                "--device",
+                "cpu",
+            ]
+        )
+        test_fa = tmp_fasta("test.fa", 5, length=30)
+        pred_out = tmp_path / "pred.tsv"
+        main(
+            [
+                "predict",
+                "-m",
+                model_path,
+                "-i",
+                test_fa,
+                "-o",
+                str(pred_out),
+                "--no-header",
+                "--device",
+                "cpu",
+            ]
+        )
+        assert len(pred_out.read_text().strip().splitlines()) == 5
+
+        ism_out = tmp_path / "ism.npz"
+        main(
+            [
+                "ism",
+                "-m",
+                model_path,
+                "-i",
+                test_fa,
+                "-o",
+                str(ism_out),
+                "--batch-size",
+                "2",
+                "--device",
+                "cpu",
+            ]
+        )
+        assert np.load(ism_out)["scores"].shape == (5, 4, 30)
+
+        for mode in ("importance", "perturbation"):
+            attr_out = tmp_path / f"attr_{mode}.npz"
+            seq_out = tmp_path / f"seq_{mode}.npz"
+            main(
+                [
+                    "explain",
+                    "-m",
+                    model_path,
+                    "-i",
+                    test_fa,
+                    "-o",
+                    str(attr_out),
+                    "-s",
+                    str(seq_out),
+                    "--mode",
+                    mode,
+                    "--batch-size",
+                    "2",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            assert np.load(attr_out)["arr_0"].shape == (5, 4, 30)
+
+        # to-deltasvm .npz roundtrip without passing -l to deltasvm
+        w_npz = tmp_path / "weights.npz"
+        dsvm_out = tmp_path / "dsvm.tsv"
+        main(["to-deltasvm", "-m", model_path, "-o", str(w_npz), "--device", "cpu"])
+        main(
+            [
+                "deltasvm",
+                "-w",
+                str(w_npz),
+                "-i",
+                test_fa,
+                "-o",
+                str(dsvm_out),
+                "--no-header",
+            ]
+        )
+        assert len(dsvm_out.read_text().strip().splitlines()) == 5
+
+    def test_train_cv_and_dinuc_shuffle_and_svr_cv(self, tmp_fasta, tmp_path):
+        pos = tmp_fasta("pos.fa", 18)
+        neg = tmp_fasta("neg.fa", 18)
+        cv_out = tmp_path / "cv.tsv"
+        main(
+            [
+                "train",
+                "-p",
+                pos,
+                "-n",
+                neg,
+                "-o",
+                str(cv_out),
+                "-x",
+                "3",
+                "-l",
+                "5",
+                "-k",
+                "3",
+                "-d",
+                "2",
+                "--device",
+                "cpu",
+            ]
+        )
+        lines = cv_out.read_text().strip().splitlines()
+        assert lines[0] == "name\tlabel\tfold\tscore"
+        assert len(lines) == 37
+
+        # train --dinuc-shuffle without -n
+        shuf_model = tmp_path / "shuf_model.npz"
+        main(
+            [
+                "train",
+                "-p",
+                pos,
+                "--dinuc-shuffle",
+                "-o",
+                str(shuf_model),
+                "-l",
+                "5",
+                "-k",
+                "3",
+                "-d",
+                "2",
+                "--seed",
+                "4",
+                "--device",
+                "cpu",
+            ]
+        )
+        assert shuf_model.exists()
+
+        # train --dinuc-shuffle -x 3 (paired folds)
+        shuf_cv = tmp_path / "shuf_cv.tsv"
+        main(
+            [
+                "train",
+                "-p",
+                pos,
+                "--dinuc-shuffle",
+                "-x",
+                "3",
+                "-o",
+                str(shuf_cv),
+                "-l",
+                "5",
+                "-k",
+                "3",
+                "-d",
+                "2",
+                "--seed",
+                "4",
+                "--device",
+                "cpu",
+            ]
+        )
+        rows = [l.split("\t") for l in shuf_cv.read_text().strip().splitlines()[1:]]
+        assert len(rows) == 36
+        pos_folds = [r[2] for r in rows[:18]]
+        neg_folds = [r[2] for r in rows[18:]]
+        assert pos_folds == neg_folds
+
+        # trainsvr -x 3
+        labels = tmp_path / "labels.txt"
+        labels.write_text("\n".join(str(0.1 * i) for i in range(18)) + "\n")
+        svr_cv = tmp_path / "svr_cv.tsv"
+        main(
+            [
+                "trainsvr",
+                "-i",
+                pos,
+                "--labels",
+                str(labels),
+                "-o",
+                str(svr_cv),
+                "-x",
+                "3",
+                "-l",
+                "5",
+                "-k",
+                "3",
+                "-d",
+                "2",
+                "--device",
+                "cpu",
+            ]
+        )
+        assert len(svr_cv.read_text().strip().splitlines()) == 19
+
+    def test_score_variants_vcf_and_negatives_cli(self, tmp_fasta, tmp_path):
+        import gzip
+
+        pos = tmp_fasta("pos.fa", 16)
+        neg = tmp_fasta("neg.fa", 16)
+        model_path = str(tmp_path / "model.npz")
+        main(
+            [
+                "train",
+                "-p",
+                pos,
+                "-n",
+                neg,
+                "-o",
+                model_path,
+                "-l",
+                "5",
+                "-k",
+                "3",
+                "-d",
+                "2",
+                "--device",
+                "cpu",
+            ]
+        )
+        rng = random.Random(55)
+        chrom = "".join(rng.choice("ACGT") for _ in range(2000))
+        genome = tmp_path / "genome.fa"
+        genome.write_text(f">chr1\n{chrom}\n")
+
+        vcf_gz = tmp_path / "vars.vcf.gz"
+        b1 = chrom[100]
+        alt1 = "A" if b1 != "A" else "G"
+        with gzip.open(vcf_gz, "wt") as f:
+            f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+            f.write(f"chr1\t101\tsnp1\t{b1}\t{alt1}\t.\tPASS\t.\n")
+            f.write(f"chr1\t201\tins1\t{chrom[200]}\t{chrom[200]}AA\t.\tPASS\t.\n")
+
+        for method in ("kernel", "gkmexplain"):
+            out = tmp_path / f"v_{method}.tsv"
+            main(
+                [
+                    "score-variants",
+                    "-m",
+                    model_path,
+                    "-i",
+                    str(vcf_gz),
+                    "--genome",
+                    str(genome),
+                    "--length",
+                    "30",
+                    "--method",
+                    method,
+                    "--batch-size",
+                    "1",
+                    "-o",
+                    str(out),
+                    "--device",
+                    "cpu",
+                ]
+            )
+            lines = out.read_text().strip().splitlines()
+            assert lines[0] == "name\tdelta"
+            assert [l.split("\t")[0] for l in lines[1:]] == ["snp1", "ins1"]
+
+        # negatives CLI: dinuc-shuffle and gc-matched
+        shuf_fa = tmp_path / "shuf.fa.gz"
+        main(
+            [
+                "negatives",
+                "--method",
+                "dinuc-shuffle",
+                "-i",
+                pos,
+                "-o",
+                str(shuf_fa),
+                "--seed",
+                "1",
+            ]
+        )
+        from gkmsvm.fasta import read_fasta
+
+        assert len(read_fasta(shuf_fa)) == 16
+
+        pos_bed = tmp_path / "peaks.bed"
+        pos_bed.write_text("chr1\t100\t150\tp1\nchr1\t300\t350\tp2\n")
+        gc_fa = tmp_path / "gc_neg.fa"
+        gc_bed = tmp_path / "gc_neg.bed"
+        main(
+            [
+                "negatives",
+                "--method",
+                "gc-matched",
+                "-i",
+                str(pos_bed),
+                "--genome",
+                str(genome),
+                "--length",
+                "50",
+                "-o",
+                str(gc_fa),
+                "--output-bed",
+                str(gc_bed),
+                "--seed",
+                "2",
+            ]
+        )
+        assert len(read_fasta(gc_fa)) == 2
+        assert len(gc_bed.read_text().strip().splitlines()) == 2

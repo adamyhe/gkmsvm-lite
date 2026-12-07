@@ -1103,3 +1103,63 @@ def test_gkmexplain_metal_per_sv_matches_cpu(kernel_type, mode):
         model.cpu()
         score = np.asarray(model(q)).ravel() - model.bias
         np.testing.assert_allclose(imp, score, rtol=0, atol=1e-6 * np.abs(score).max())
+
+
+@pytest.mark.parametrize("kernel_type", ["gkm_esttrunc", "gkmrbf", "wgkmrbf"])
+def test_variant_delta_mlx_matches_cpu(kernel_type):
+    """score_variants(method='kernel') via Metal diff-window variant_delta matches CPU."""
+    from gkmsvm.inputs import as_batch
+
+    rng = np.random.default_rng(19)
+    sv = np.stack([one_hot_encode(s) for s in _make_seqs(40, 50, seed=19)])
+    coef = rng.standard_normal(40).astype(np.float32)
+    params = {"L": 8, "k": 5, "d": 2, "gamma": 2.0, "M": 20, "H": 6.0}
+    model = GkmSVM(sv, coef, -0.1, kernel_type, params)
+    model.use_lmer_table = False
+
+    refs = _make_seqs(6, 50, seed=21)
+    alts = list(refs)
+    # 0: identical, 1-2: SNPs, 3-4: insertion & deletion, 5: multi-SNP
+    for i in (1, 2):
+        s = list(alts[i])
+        s[25] = "A" if s[25] != "A" else "G"
+        alts[i] = "".join(s)
+    alts[3] = refs[3][:25] + "AAA" + refs[3][25:]
+    alts[4] = refs[4][:25] + refs[4][28:]
+    alts[5] = _make_seqs(1, 50, seed=99)[0]
+
+    xr, lr = as_batch(refs)
+    xa, la = as_batch(alts)
+    cpu_delta = np.asarray(
+        model.score_variants(xr, xa, method="kernel", ref_lengths=lr, alt_lengths=la)
+    ).ravel()
+    model.mlx()
+    mlx_delta = np.array(
+        model.score_variants(
+            to_mlx(xr), to_mlx(xa), method="kernel", ref_lengths=lr, alt_lengths=la
+        )
+    ).ravel()
+    assert mlx_delta[0] == pytest.approx(0.0, abs=1e-6)
+    np.testing.assert_allclose(mlx_delta, cpu_delta, rtol=1e-4, atol=1e-4)
+
+
+def test_explain_table_mlx_persists_across_cpu():
+    """Explain tables built while model is on MLX live on model._explain_tables."""
+    from gkmsvm.explain import gkmexplain
+
+    model = _make_model(
+        15, 25, "gkm_esttrunc", {"L": 6, "k": 4, "d": 2, "include_rc": True}, seed=7
+    )
+    model.use_explain_table = True
+    x = np.stack([one_hot_encode(s) for s in _make_seqs(2, 25, seed=8)])
+    ref = gkmexplain(model, x, mode="hypothetical")
+    model._explain_tables.clear()
+
+    model.mlx()
+    got = gkmexplain(model, to_mlx(x), mode="hypothetical")
+    assert len(model._explain_tables) == 1
+    np.testing.assert_allclose(got, ref, atol=1e-6)
+    # Moving back to CPU keeps the cached explain table
+    model.cpu()
+    assert len(model._explain_tables) == 1
+    np.testing.assert_allclose(gkmexplain(model, x, mode="hypothetical"), ref, atol=1e-6)

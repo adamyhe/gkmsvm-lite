@@ -147,3 +147,26 @@ def test_clear_caches_rebuilds():
     np.testing.assert_array_equal(np.asarray(model(X)), table_scores)
     model.use_lmer_table = False
     np.testing.assert_array_equal(np.asarray(model(X)), kernel_scores)
+
+
+def test_wht_table_works_without_join_plan():
+    """WHT builds the exact l-mer table even for large d / -t 0 without d,
+    where masked._join_plan() returns None."""
+    rng = np.random.default_rng(6)
+    sv = _onehot(20, 40, rng)
+    X = _onehot(15, 50, rng)
+    # l=8, k=5, d=8 on gkm_estfull has min_matches=0 (no masked join plan)
+    model = GkmSVM(
+        sv,
+        rng.normal(size=20),
+        -0.1,
+        "gkm_estfull",
+        {"L": 8, "k": 5, "d": 8, "include_rc": True},
+    )
+    assert model.kernel._join_plan() is None
+    model.use_lmer_table = False
+    ref = np.asarray(model(X))
+    model.use_lmer_table = True
+    got = np.asarray(model(X))
+    assert isinstance(model._lmer_table, np.ndarray)
+    np.testing.assert_allclose(got, ref, rtol=1e-10, atol=1e-12)

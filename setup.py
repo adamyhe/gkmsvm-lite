@@ -47,7 +47,7 @@ setup(
         Extension(
             "gkmsvm._csmo",
             sources=["src/gkmsvm/_csmo.c"],
-            extra_compile_args=["-O2"],
+            extra_compile_args=["/O2"] if sys.platform == "win32" else ["-O3"],
         ),
     ],
     cmdclass={"build_ext": OptionalBuildExt},

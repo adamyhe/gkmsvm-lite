@@ -24,8 +24,16 @@
 
 #ifdef _WIN32
   #define EXPORT __declspec(dllexport)
+static double monotonic_seconds(void) {
+    return (double)clock() / (double)CLOCKS_PER_SEC;
+}
 #else
   #define EXPORT __attribute__((visibility("default")))
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 #endif
 
 /* Callback: fill out[0..N-1] with normalized K(idx, :) over the N training
@@ -34,22 +42,23 @@
 typedef void (*column_callback_t)(int idx, int N, double *out, void *cache);
 
 /* ------------------------------------------------------------------ */
-/* LRU kernel column cache                                            */
+/* LRU kernel column cache (float32 storage, as LIBSVM Qfloat)        */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
     int capacity;
     int N;
     int *col_index;      /* which training index is in each slot (-1 = empty) */
-    double **data;        /* column data for each slot */
-    long *last_used;      /* access counter for LRU eviction */
+    float **data;        /* float32 column data for each slot (2x capacity) */
+    double *cb_buf;      /* reusable float64 buffer for Python callback */
+    long *last_used;     /* access counter for LRU eviction */
     long timer;
     column_callback_t callback;
     long hits;
     long misses;
-    int *slot_of;         /* slot holding each training index (-1 = not cached) */
-    int *prefetched;      /* per slot: 1 if inserted by prefetch and not yet requested */
-    double *in_cache;     /* caller-visible [N] flags: 1.0 if cached */
+    int *slot_of;        /* slot holding each training index (-1 = not cached) */
+    int *prefetched;     /* per slot: 1 if inserted by prefetch and not yet requested */
+    double *in_cache;    /* caller-visible [N] flags: 1.0 if cached */
 } ColumnCache;
 
 static ColumnCache *cache_create(int capacity, int N,
@@ -59,7 +68,8 @@ static ColumnCache *cache_create(int capacity, int N,
     c->capacity = capacity;
     c->N = N;
     c->col_index = (int *)malloc(capacity * sizeof(int));
-    c->data = (double **)malloc(capacity * sizeof(double *));
+    c->data = (float **)malloc(capacity * sizeof(float *));
+    c->cb_buf = (double *)malloc(N * sizeof(double));
     c->last_used = (long *)calloc(capacity, sizeof(long));
     c->timer = 0;
     c->callback = cb;
@@ -74,7 +84,7 @@ static ColumnCache *cache_create(int capacity, int N,
     }
     for (int i = 0; i < capacity; i++) {
         c->col_index[i] = -1;
-        c->data[i] = (double *)malloc(N * sizeof(double));
+        c->data[i] = (float *)malloc(N * sizeof(float));
     }
     return c;
 }
@@ -83,6 +93,7 @@ static void cache_destroy(ColumnCache *c) {
     for (int i = 0; i < c->capacity; i++)
         free(c->data[i]);
     free(c->data);
+    free(c->cb_buf);
     free(c->col_index);
     free(c->last_used);
     free(c->slot_of);
@@ -90,7 +101,7 @@ static void cache_destroy(ColumnCache *c) {
     free(c);
 }
 
-static double *cache_get(ColumnCache *c, int idx) {
+static float *cache_get(ColumnCache *c, int idx) {
     c->timer++;
     int s = c->slot_of[idx];
     if (s >= 0) {
@@ -103,10 +114,10 @@ static double *cache_get(ColumnCache *c, int idx) {
     c->misses++;
     int lru_slot = 0;
     long lru_time = c->last_used[0];
-    for (int s = 1; s < c->capacity; s++) {
-        if (c->last_used[s] < lru_time) {
-            lru_time = c->last_used[s];
-            lru_slot = s;
+    for (int k = 1; k < c->capacity; k++) {
+        if (c->last_used[k] < lru_time) {
+            lru_time = c->last_used[k];
+            lru_slot = k;
         }
     }
     /* Fill slot via callback */
@@ -120,8 +131,11 @@ static double *cache_get(ColumnCache *c, int idx) {
     c->col_index[lru_slot] = idx;
     c->last_used[lru_slot] = c->timer;
     c->prefetched[lru_slot] = 0;
-    c->callback(idx, c->N, c->data[lru_slot], c);
-    return c->data[lru_slot];
+    c->callback(idx, c->N, c->cb_buf, c);
+    float *dst = c->data[lru_slot];
+    for (int k = 0; k < c->N; k++)
+        dst[k] = (float)c->cb_buf[k];
+    return dst;
 }
 
 /* A slot a prefetched column may use: a free one, else the least recently
@@ -158,7 +172,9 @@ EXPORT int csmo_cache_insert(void *cache, int idx, const double *col) {
         c->slot_of[old] = -1;
         c->in_cache[old] = 0.0;
     }
-    memcpy(c->data[s], col, c->N * sizeof(double));
+    float *dst = c->data[s];
+    for (int k = 0; k < c->N; k++)
+        dst[k] = (float)col[k];
     c->col_index[s] = idx;
     c->slot_of[idx] = s;
     c->in_cache[idx] = 1.0;
@@ -207,13 +223,21 @@ EXPORT int csmo_solve(
     double *G     = state + n;
     /* Upper bound of alpha[t]: Cp for positives, Cn for negatives (LS-GKM -w) */
 #define C_OF(t) (y[t] > 0 ? Cp : Cn)
-    for (int i = 0; i < n; i++) alpha[i] = 0.0;
-    int    *active = (int *)malloc(n * sizeof(int));
+    /* Active-set permutation + LIBSVM-style G_bar lazy gradient reconstruction:
+     * active_idx[0..n_active-1] are active variables; active_idx[n_active..n-1]
+     * are shrunk. G is updated only on the active set; G_bar tracks the exact
+     * sum over UPPER-bound variables so unshrinking reconstructs inactive
+     * gradients by adding only FREE variables. */
+    int *active_idx = (int *)malloc(n * sizeof(int));
+    unsigned char *status = (unsigned char *)calloc(n, sizeof(unsigned char));
+    double *G_bar = (double *)calloc(n, sizeof(double));
     int n_active = n;
 
     for (int i = 0; i < n; i++) {
+        alpha[i] = 0.0;
         G[i] = p[i];
-        active[i] = 1;
+        active_idx[i] = i;
+        /* status[i] = 0 (LOWER: alpha == 0) */
     }
 
     ColumnCache *cache = cache_create(cache_columns, N, get_column, state + 2 * n);
@@ -225,8 +249,7 @@ EXPORT int csmo_solve(
     double m_val = INFINITY;
     double M_val = -INFINITY;
 
-    struct timespec t_start, t_now;
-    clock_gettime(CLOCK_MONOTONIC, &t_start);
+    double t_start = monotonic_seconds();
 
     int iteration;
     for (iteration = 0; iteration < max_iter; iteration++) {
@@ -235,11 +258,12 @@ EXPORT int csmo_solve(
         M_val = INFINITY;
         int i_best = -1;
 
-        for (int t = 0; t < n; t++) {
-            if (!active[t]) continue;
+        for (int k = 0; k < n_active; k++) {
+            int t = active_idx[k];
             double neg_yG = -y[t] * G[t];
-            int in_up  = (y[t] > 0 && alpha[t] < Cp) || (y[t] < 0 && alpha[t] > 0);
-            int in_low = (y[t] > 0 && alpha[t] > 0) || (y[t] < 0 && alpha[t] < Cn);
+            unsigned char st = status[t];
+            int in_up  = (y[t] > 0 && st != 2) || (y[t] < 0 && st != 0);
+            int in_low = (y[t] > 0 && st != 0) || (y[t] < 0 && st != 2);
             if (in_up && neg_yG > m_val) {
                 m_val = neg_yG;
                 i_best = t;
@@ -249,9 +273,23 @@ EXPORT int csmo_solve(
             }
         }
 
-        if (i_best < 0) {
+        if (i_best < 0 || (m_val - M_val) < tol) {
+            gap = (i_best < 0) ? 0.0 : (m_val - M_val);
             if (unshrink_needed) {
-                for (int t = 0; t < n; t++) active[t] = 1;
+                /* Reconstruct gradients for inactive variables */
+                for (int k = n_active; k < n; k++) {
+                    int t = active_idx[k];
+                    G[t] = p[t] + G_bar[t];
+                }
+                for (int s = 0; s < n; s++) {
+                    if (status[s] != 1) continue;
+                    const float *K_col_s = cache_get(cache, s < N ? s : s - N);
+                    double as_ys = alpha[s] * y[s];
+                    for (int k = n_active; k < n; k++) {
+                        int t = active_idx[k];
+                        G[t] += y[t] * as_ys * (double)K_col_s[t < N ? t : t - N];
+                    }
+                }
                 n_active = n;
                 unshrink_needed = 0;
                 continue;
@@ -265,9 +303,7 @@ EXPORT int csmo_solve(
             int n_sv = 0;
             for (int t = 0; t < n; t++)
                 if (alpha[t] > 1e-10) n_sv++;
-            clock_gettime(CLOCK_MONOTONIC, &t_now);
-            double elapsed = (t_now.tv_sec - t_start.tv_sec)
-                           + (t_now.tv_nsec - t_start.tv_nsec) * 1e-9;
+            double elapsed = monotonic_seconds() - t_start;
             long total = cache->hits + cache->misses;
             double hr = total > 0 ? 100.0 * cache->hits / total : 0.0;
             fprintf(stderr,
@@ -277,36 +313,31 @@ EXPORT int csmo_solve(
             fflush(stderr);
         }
 
-        if (gap < tol) {
-            if (unshrink_needed) {
-                for (int t = 0; t < n; t++) active[t] = 1;
-                n_active = n;
-                unshrink_needed = 0;
-                continue;
-            }
-            break;
-        }
-
-        /* Shrinking */
+        /* Shrinking: only shrink exact LOWER (0) or UPPER (2) variables */
         if (iteration > 0 && iteration % shrink_interval == 0) {
             int shrunk = 0;
-            for (int t = 0; t < n; t++) {
-                if (!active[t]) continue;
-                double neg_yG = -y[t] * G[t];
-                int at_zero = alpha[t] < 1e-10;
-                int at_C = alpha[t] > C_OF(t) - 1e-10;
+            int k = 0;
+            while (k < n_active) {
+                int t = active_idx[k];
+                unsigned char st = status[t];
                 int do_shrink = 0;
-                if (at_zero && y[t] > 0 && neg_yG < M_val) do_shrink = 1;
-                if (at_zero && y[t] < 0 && neg_yG > m_val) do_shrink = 1;
-                if (at_C && y[t] > 0 && neg_yG > m_val) do_shrink = 1;
-                if (at_C && y[t] < 0 && neg_yG < M_val) do_shrink = 1;
+                if (st == 0 || st == 2) {
+                    double neg_yG = -y[t] * G[t];
+                    if (st == 0 && y[t] > 0 && neg_yG < M_val) do_shrink = 1;
+                    if (st == 0 && y[t] < 0 && neg_yG > m_val) do_shrink = 1;
+                    if (st == 2 && y[t] > 0 && neg_yG > m_val) do_shrink = 1;
+                    if (st == 2 && y[t] < 0 && neg_yG < M_val) do_shrink = 1;
+                }
                 if (do_shrink) {
-                    active[t] = 0;
+                    n_active--;
+                    active_idx[k] = active_idx[n_active];
+                    active_idx[n_active] = t;
                     shrunk++;
+                } else {
+                    k++;
                 }
             }
             if (shrunk > 0) {
-                n_active -= shrunk;
                 unshrink_needed = 1;
                 if (verbose) {
                     fprintf(stderr, "  shrink: removed %d, active=%d/%d\n",
@@ -317,23 +348,22 @@ EXPORT int csmo_solve(
             }
         }
 
-        /* WSS3: select j by second-order gain */
-        double *K_col_i = cache_get(cache, i_best < N ? i_best : i_best - N);
+        /* WSS3: select j by second-order gain over active set */
+        const float *K_col_i = cache_get(cache, i_best < N ? i_best : i_best - N);
 
         int j_best = -1;
         double best_gain = -INFINITY;
 
-        for (int t = 0; t < n; t++) {
-            if (!active[t]) continue;
+        for (int k = 0; k < n_active; k++) {
+            int t = active_idx[k];
+            unsigned char st = status[t];
+            int in_low = (y[t] > 0 && st != 0) || (y[t] < 0 && st != 2);
+            if (!in_low) continue;
             double neg_yG = -y[t] * G[t];
-            int in_low = (y[t] > 0 && alpha[t] > 0) || (y[t] < 0 && alpha[t] < Cn);
-            if (!in_low || neg_yG >= m_val) continue;
+            if (neg_yG >= m_val) continue;
 
             double b = m_val - neg_yG;
-            /* Q_ii = 1 for normalized, K_col_i[i_best] = 1,
-               Q_jj = 1, a = 2 - 2*K(i,j) for normalized.
-               General: a = Q_diag[i] + Q_diag[j] - 2*K(i,j). */
-            double a = 1.0 + 1.0 - 2.0 * K_col_i[t < N ? t : t - N];
+            double a = 1.0 + 1.0 - 2.0 * (double)K_col_i[t < N ? t : t - N];
             if (a < 1e-12) a = 1e-12;
             double gain = b * b / a;
             if (gain > best_gain) {
@@ -344,7 +374,19 @@ EXPORT int csmo_solve(
 
         if (j_best < 0) {
             if (unshrink_needed) {
-                for (int t = 0; t < n; t++) active[t] = 1;
+                for (int k = n_active; k < n; k++) {
+                    int t = active_idx[k];
+                    G[t] = p[t] + G_bar[t];
+                }
+                for (int s = 0; s < n; s++) {
+                    if (status[s] != 1) continue;
+                    const float *K_col_s = cache_get(cache, s < N ? s : s - N);
+                    double as_ys = alpha[s] * y[s];
+                    for (int k = n_active; k < n; k++) {
+                        int t = active_idx[k];
+                        G[t] += y[t] * as_ys * (double)K_col_s[t < N ? t : t - N];
+                    }
+                }
                 n_active = n;
                 unshrink_needed = 0;
                 continue;
@@ -352,11 +394,11 @@ EXPORT int csmo_solve(
             break;
         }
 
-        double *K_col_j = cache_get(cache, j_best < N ? j_best : j_best - N);
+        const float *K_col_j = cache_get(cache, j_best < N ? j_best : j_best - N);
 
         /* Compute step */
         int i = i_best, j = j_best;
-        double K_ij = K_col_i[j < N ? j : j - N];
+        double K_ij = (double)K_col_i[j < N ? j : j - N];
         double a = 1.0 + 1.0 - 2.0 * K_ij;
         if (a <= 0) a = 1e-12;
 
@@ -378,17 +420,61 @@ EXPORT int csmo_solve(
         if (d_j > hi) d_j = hi;
         double d_i = -s * d_j;
 
-        /* Update */
+        double old_i = alpha[i], old_j = alpha[j];
         alpha[i] += d_i;
         alpha[j] += d_j;
+        if (alpha[i] <= 0.0) alpha[i] = 0.0;
+        else if (alpha[i] >= C_i) alpha[i] = C_i;
+        if (alpha[j] <= 0.0) alpha[j] = 0.0;
+        else if (alpha[j] >= C_j) alpha[j] = C_j;
+        d_i = alpha[i] - old_i;
+        d_j = alpha[j] - old_j;
 
-        for (int t = 0; t < N; t++) {
-            G[t] += d_i * y[i] * y[t] * K_col_i[t]
-                  + d_j * y[j] * y[t] * K_col_j[t];
+        /* Update G only on active set */
+        double di_yi = d_i * y[i];
+        double dj_yj = d_j * y[j];
+        for (int k = 0; k < n_active; k++) {
+            int t = active_idx[k];
+            int seq = t < N ? t : t - N;
+            G[t] += y[t] * (di_yi * (double)K_col_i[seq]
+                          + dj_yj * (double)K_col_j[seq]);
         }
-        for (int t = N; t < n; t++) {
-            G[t] += d_i * y[i] * y[t] * K_col_i[t - N]
-                  + d_j * y[j] * y[t] * K_col_j[t - N];
+
+        /* Maintain exact bound status and G_bar on UPPER-bound transitions */
+        int was_upper_i = (status[i] == 2);
+        int is_upper_i = (alpha[i] >= C_i);
+        status[i] = (alpha[i] <= 0.0) ? 0 : (is_upper_i ? 2 : 1);
+        if (was_upper_i != is_upper_i) {
+            double dcy = (is_upper_i ? C_i : -C_i) * y[i];
+            for (int t = 0; t < n; t++) {
+                G_bar[t] += y[t] * dcy * (double)K_col_i[t < N ? t : t - N];
+            }
+        }
+        int was_upper_j = (status[j] == 2);
+        int is_upper_j = (alpha[j] >= C_j);
+        status[j] = (alpha[j] <= 0.0) ? 0 : (is_upper_j ? 2 : 1);
+        if (was_upper_j != is_upper_j) {
+            double dcy = (is_upper_j ? C_j : -C_j) * y[j];
+            for (int t = 0; t < n; t++) {
+                G_bar[t] += y[t] * dcy * (double)K_col_j[t < N ? t : t - N];
+            }
+        }
+    }
+
+    /* If max_iter stopped while shrunk, reconstruct inactive gradients for bias */
+    if (n_active < n) {
+        for (int k = n_active; k < n; k++) {
+            int t = active_idx[k];
+            G[t] = p[t] + G_bar[t];
+        }
+        for (int s = 0; s < n; s++) {
+            if (status[s] != 1) continue;
+            const float *K_col_s = cache_get(cache, s < N ? s : s - N);
+            double as_ys = alpha[s] * y[s];
+            for (int k = n_active; k < n; k++) {
+                int t = active_idx[k];
+                G[t] += y[t] * as_ys * (double)K_col_s[t < N ? t : t - N];
+            }
         }
     }
 
@@ -396,9 +482,7 @@ EXPORT int csmo_solve(
         int n_sv = 0;
         for (int t = 0; t < n; t++)
             if (alpha[t] > 1e-10) n_sv++;
-        clock_gettime(CLOCK_MONOTONIC, &t_now);
-        double elapsed = (t_now.tv_sec - t_start.tv_sec)
-                       + (t_now.tv_nsec - t_start.tv_nsec) * 1e-9;
+        double elapsed = monotonic_seconds() - t_start;
         long total = cache->hits + cache->misses;
         double hr = total > 0 ? 100.0 * cache->hits / total : 0.0;
         fprintf(stderr,
@@ -429,7 +513,9 @@ EXPORT int csmo_solve(
     *rho_out = -rho;
 
     cache_destroy(cache);
-    free(active);
+    free(active_idx);
+    free(status);
+    free(G_bar);
 
     return iteration;
 #undef C_OF

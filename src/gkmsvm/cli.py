@@ -18,6 +18,16 @@ def _add_device_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_threads_arg(parser: argparse.ArgumentParser, *, root: bool = False) -> None:
+    parser.add_argument(
+        "-T",
+        "--threads",
+        type=int,
+        default=None if root else argparse.SUPPRESS,
+        help="Number of CPU threads for Numba kernels (default: all available).",
+    )
+
+
 # Window length for training when --length isn't given: the ENCODE gkm-SVM
 # and DART-Eval convention
 TRAIN_LENGTH = 300
@@ -219,8 +229,47 @@ def _add_train_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="SMO kernel-column cache size (default: sized from available RAM).",
     )
+    parser.add_argument(
+        "--n-components",
+        type=int,
+        default=None,
+        help="Number of Nyström landmarks (for --solver nystrom).",
+    )
+    parser.add_argument(
+        "--tol",
+        type=float,
+        default=1e-3,
+        help="Stopping tolerance (default: 1e-3).",
+    )
+    parser.add_argument(
+        "--max-iter",
+        type=int,
+        default=10_000_000,
+        help="Maximum SMO iterations (default: 10000000).",
+    )
+    parser.add_argument(
+        "--max-gram-gb",
+        type=float,
+        default=None,
+        help="Cap on precomputed Gram size (GB) for --solver auto.",
+    )
+    parser.add_argument(
+        "-x",
+        "--cv",
+        type=int,
+        default=0,
+        help="Run K-fold cross-validation (e.g. -x 5, as LS-GKM) and write "
+        "out-of-fold predictions TSV to -o instead of fitting a single model.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for CV splits, Nyström landmarks, and shuffling (default: 42).",
+    )
     _add_kernel_args(parser)
     _add_device_arg(parser)
+    _add_threads_arg(parser)
     _add_input_args(
         parser,
         length_default="300 (when records differ in length)",
@@ -234,14 +283,30 @@ def _load_model(path: str, device: str = "cpu"):
     return load_model(path, device=device)
 
 
-def _write_tsv(path: str | None, columns: tuple[str, str], names, values) -> None:
+def _write_tsv(
+    path: str | None,
+    columns: tuple[str, ...],
+    names,
+    values,
+    *,
+    header: bool = True,
+) -> None:
     """Two-column TSV to `path`, or stdout when None."""
     import contextlib
 
     with contextlib.nullcontext(sys.stdout) if path is None else open(path, "w") as out:
-        out.write("\t".join(columns) + "\n")
+        if header:
+            out.write("\t".join(columns) + "\n")
         for name, value in zip(names, values):
             out.write(f"{name}\t{value:.6f}\n")
+
+
+def _write_cv_tsv(path: str, names, labels, folds, preds) -> None:
+    """Write out-of-fold CV predictions TSV."""
+    with open(path, "w") as out:
+        out.write("name\tlabel\tfold\tscore\n")
+        for name, lab, fold, score in zip(names, labels, folds, preds):
+            out.write(f"{name}\t{lab:g}\t{int(fold)}\t{score:.6f}\n")
 
 
 def _save_model(model, path: str) -> None:
@@ -263,7 +328,9 @@ def cmd_predict(args: argparse.Namespace) -> None:
     scores = to_cpu(
         model(X, lengths=lengths, batch_size=args.batch_size, verbose=args.verbose)
     ).ravel()
-    _write_tsv(args.output, ("name", "score"), names, scores)
+    _write_tsv(
+        args.output, ("name", "score"), names, scores, header=not args.no_header
+    )
     if args.output:
         print(f"Wrote {len(scores)} scores to {args.output}", file=sys.stderr)
 
@@ -281,28 +348,65 @@ def _train_kwargs(args: argparse.Namespace) -> dict:
         "H": args.H,
         "include_rc": not args.no_rc,
         "solver": args.solver,
+        "n_components": args.n_components,
         "cache_size": args.cache_size,
+        "tol": args.tol,
+        "max_iter": args.max_iter,
+        "max_gram_gb": args.max_gram_gb,
         "device": args.device,
         "allow_other_bases": args.allow_other_bases,
+        "random_state": args.seed,
         "verbose": args.verbose,
     }
 
 
 def cmd_train(args: argparse.Namespace) -> None:
-    from gkmsvm.train import train_gkmsvm
+    from gkmsvm.train import cross_val_gkmsvm, train_gkmsvm
+
+    if args.negatives is None and not args.dinuc_shuffle:
+        _fail("give -n/--negatives or --dinuc-shuffle")
+    if args.negatives is not None and args.dinuc_shuffle:
+        _fail("give either -n/--negatives or --dinuc-shuffle, not both")
 
     length = args.length or TRAIN_LENGTH
-    _, pos, pos_len, _ = _load_inputs(args, args.positives, length)
-    _, neg, neg_len, _ = _load_inputs(args, args.negatives, length)
-    if not args.variable_length and pos.shape[-1] != neg.shape[-1]:
-        _fail(
-            f"positives are {pos.shape[-1]} bp and negatives {neg.shape[-1]} bp; give "
-            "--length to crop both"
+    pos_names, pos, pos_len, _ = _load_inputs(args, args.positives, length)
+    if args.dinuc_shuffle:
+        neg_arg = "dinuc_shuffle"
+        neg_names = [f"{nm}_shuf" for nm in pos_names]
+    else:
+        neg_names, neg, neg_len, _ = _load_inputs(args, args.negatives, length)
+        if not args.variable_length and pos.shape[-1] != neg.shape[-1]:
+            _fail(
+                f"positives are {pos.shape[-1]} bp and negatives {neg.shape[-1]} bp; "
+                "give --length to crop both"
+            )
+        neg_arg = _as_list(neg, neg_len)
+
+    if args.cv and args.cv > 0:
+        res = cross_val_gkmsvm(
+            _as_list(pos, pos_len),
+            neg_arg,
+            n_folds=args.cv,
+            pos_weight=args.w,
+            **_train_kwargs(args),
         )
+        _write_cv_tsv(
+            args.output,
+            pos_names + neg_names,
+            res["labels"],
+            res["folds"],
+            res["predictions"],
+        )
+        print(
+            f"{args.cv}-fold CV complete -> {args.output} "
+            f"(AUROC={res['auroc']:.4f}, AUPRC={res['auprc']:.4f})",
+            file=sys.stderr,
+        )
+        return
 
     model = train_gkmsvm(
         _as_list(pos, pos_len),
-        _as_list(neg, neg_len),
+        neg_arg,
         pos_weight=args.w,
         **_train_kwargs(args),
     )
@@ -310,15 +414,33 @@ def cmd_train(args: argparse.Namespace) -> None:
 
 
 def cmd_trainsvr(args: argparse.Namespace) -> None:
-    from gkmsvm.train import train_gkmsvr
+    from gkmsvm.train import cross_val_gkmsvr, train_gkmsvr
 
-    _, X, lengths, mask = _load_inputs(args, args.input, args.length or TRAIN_LENGTH)
+    names, X, lengths, mask = _load_inputs(args, args.input, args.length or TRAIN_LENGTH)
     labels = np.loadtxt(Path(args.labels), dtype=np.float64)
     n_in = len(mask) if mask is not None else X.shape[0]
     if labels.shape[0] != n_in:
         _fail(f"{n_in} sequences but {labels.shape[0]} labels")
     if mask is not None:
         labels = labels[mask]  # labels of the loci kept
+
+    if args.cv and args.cv > 0:
+        res = cross_val_gkmsvr(
+            _as_list(X, lengths),
+            labels,
+            n_folds=args.cv,
+            epsilon=args.epsilon,
+            **_train_kwargs(args),
+        )
+        _write_cv_tsv(
+            args.output, names, res["labels"], res["folds"], res["predictions"]
+        )
+        print(
+            f"{args.cv}-fold SVR CV complete -> {args.output} "
+            f"(r={res['r']:.4f}, R2={res['r2']:.4f}, RMSE={res['rmse']:.4f})",
+            file=sys.stderr,
+        )
+        return
 
     model = train_gkmsvr(
         _as_list(X, lengths),
@@ -338,7 +460,9 @@ def cmd_ism(args: argparse.Namespace) -> None:
     names = np.array(names)
     one_hot = _saved_one_hot(X, lengths)
 
-    result = ism(model, X, lengths=lengths, verbose=args.verbose)
+    result = ism(
+        model, X, lengths=lengths, batch_size=args.batch_size, verbose=args.verbose
+    )
     result = to_cpu(result)
 
     # With --variable-length, rows are padded past their lengths
@@ -358,8 +482,15 @@ def cmd_explain(args: argparse.Namespace) -> None:
     _, X, lengths, _ = _load_inputs(args, args.input, _model_length(model))
     one_hot = _saved_one_hot(X, lengths)
 
-    hyp = to_cpu(
-        gkmexplain(model, X, mode="hypothetical", lengths=lengths, verbose=args.verbose)
+    attr = to_cpu(
+        gkmexplain(
+            model,
+            X,
+            mode=args.mode,
+            lengths=lengths,
+            batch_size=args.batch_size,
+            verbose=args.verbose,
+        )
     )
 
     # Two files: sequences and attributions, each [B, 4, L] as arr_0.
@@ -369,11 +500,11 @@ def cmd_explain(args: argparse.Namespace) -> None:
     attr_path = args.output
 
     extra = {} if lengths is None else {"lengths": lengths}
-    np.savez(attr_path, hyp.astype(np.float32), **extra)
+    np.savez(attr_path, attr.astype(np.float32), **extra)
     np.savez(seq_path, one_hot, **extra)
 
     print(
-        f"Wrote attributions {hyp.shape} to {attr_path}",
+        f"Wrote {args.mode} attributions {attr.shape} to {attr_path}",
         file=sys.stderr,
     )
     print(
@@ -386,29 +517,39 @@ def cmd_explain(args: argparse.Namespace) -> None:
             "'lengths'); TF-MoDISco expects one length (crop with --length)",
             file=sys.stderr,
         )
-    print(
-        f"Run: modisco motifs -s {seq_path} -a {attr_path} "
-        f"-n 2000 -o modisco_results.h5",
-        file=sys.stderr,
-    )
+    if args.mode == "hypothetical":
+        print(
+            f"Run: modisco motifs -s {seq_path} -a {attr_path} "
+            f"-n 2000 -o modisco_results.h5",
+            file=sys.stderr,
+        )
 
 
 def cmd_deltasvm(args: argparse.Namespace) -> None:
-    from gkmsvm.importers.deltasvm import load_deltasvm_model
+    from gkmsvm.backend import to_cpu
 
-    dsvm = load_deltasvm_model(
-        args.weights,
-        args.l,
-        include_rc=not args.no_rc,
-        device=args.device,
-    )
+    if str(args.weights).lower().endswith(".npz"):
+        from gkmsvm.serialization import load_deltasvm_npz
+
+        dsvm = load_deltasvm_npz(args.weights, device=args.device)
+    else:
+        if args.l is None:
+            _fail("-l is required for text DeltaSVM weight files")
+        from gkmsvm.importers.deltasvm import load_deltasvm_model
+
+        dsvm = load_deltasvm_model(
+            args.weights,
+            args.l,
+            include_rc=not args.no_rc,
+            device=args.device,
+        )
 
     names, X, lengths, _ = _load_inputs(args, args.input, None)
 
-    from gkmsvm.backend import to_cpu
-
     scores = to_cpu(dsvm(X, lengths=lengths, verbose=args.verbose).flatten())
-    _write_tsv(args.output, ("name", "score"), names, scores)
+    _write_tsv(
+        args.output, ("name", "score"), names, scores, header=not args.no_header
+    )
 
 
 def cmd_to_deltasvm(args: argparse.Namespace) -> None:
@@ -418,7 +559,12 @@ def cmd_to_deltasvm(args: argparse.Namespace) -> None:
     )
 
     output = Path(args.output)
-    _save_deltasvm_weights(dsvm, output)
+    if str(output).lower().endswith(".npz"):
+        from gkmsvm.serialization import save_deltasvm_npz
+
+        save_deltasvm_npz(dsvm, output)
+    else:
+        _save_deltasvm_weights(dsvm, output)
 
     print(
         f"Converted to DeltaSVM ({dsvm.num_kmers:,}/{dsvm.weights.shape[0]:,} "
@@ -449,15 +595,49 @@ def cmd_score_variants(args: argparse.Namespace) -> None:
 
     model = _load_model(args.model, device=args.device)
 
-    ref_names, X_ref, ref_len, _ = _load_inputs(args, args.ref, _model_length(model))
-    _, X_alt, alt_len, _ = _load_inputs(args, args.alt, _model_length(model))
-    if X_ref.shape[0] != X_alt.shape[0] or (
-        not args.variable_length and X_ref.shape != X_alt.shape
-    ):
-        _fail(
-            f"{X_ref.shape[0]} ref sequences of {X_ref.shape[-1]} bp but "
-            f"{X_alt.shape[0]} alt sequences of {X_alt.shape[-1]} bp"
+    use_vcf = args.input is not None
+    use_fa = args.ref is not None or args.alt is not None
+    if use_vcf and use_fa:
+        _fail("give either --ref/--alt FASTAs or -i/--input with --genome, not both")
+    if use_vcf:
+        if not args.genome:
+            _fail("-i/--input variants require --genome")
+        from gkmsvm.codec import encode_codes
+        from gkmsvm.fasta import variant_sequences
+        from gkmsvm.inputs import as_batch
+
+        length = args.length or _model_length(model) or TRAIN_LENGTH
+        ref_seqs, alt_seqs, ref_names, mask = variant_sequences(
+            args.input, args.genome, in_window=length
         )
+        if (~mask).any():
+            print(
+                f"Dropped {int((~mask).sum())} of {len(mask)} variants (chromosome "
+                "missing from genome or window past its end)",
+                file=sys.stderr,
+            )
+        if not ref_seqs:
+            _fail("no valid variants left after genome window extraction")
+        X_ref, ref_len = as_batch(
+            [encode_codes(s, allow_other=True) for s in ref_seqs]
+        )
+        X_alt, alt_len = as_batch(
+            [encode_codes(s, allow_other=True) for s in alt_seqs]
+        )
+    else:
+        if args.ref is None or args.alt is None:
+            _fail("give both --ref and --alt, or -i/--input with --genome")
+        ref_names, X_ref, ref_len, _ = _load_inputs(
+            args, args.ref, _model_length(model)
+        )
+        _, X_alt, alt_len, _ = _load_inputs(args, args.alt, _model_length(model))
+        if X_ref.shape[0] != X_alt.shape[0] or (
+            not args.variable_length and X_ref.shape != X_alt.shape
+        ):
+            _fail(
+                f"{X_ref.shape[0]} ref sequences of {X_ref.shape[-1]} bp but "
+                f"{X_alt.shape[0]} alt sequences of {X_alt.shape[-1]} bp"
+            )
 
     deltas = to_cpu(
         model.score_variants(
@@ -466,10 +646,88 @@ def cmd_score_variants(args: argparse.Namespace) -> None:
             method=args.method,
             ref_lengths=ref_len,
             alt_lengths=alt_len,
+            batch_size=args.batch_size,
             verbose=args.verbose,
         )
     ).ravel()
-    _write_tsv(args.output, ("name", "delta"), ref_names, deltas)
+    _write_tsv(
+        args.output,
+        ("name", "delta"),
+        ref_names,
+        deltas,
+        header=not args.no_header,
+    )
+
+
+def cmd_negatives(args: argparse.Namespace) -> None:
+    from gkmsvm.fasta import write_fasta
+
+    if args.method == "gc-matched":
+        if not args.genome:
+            _fail("--method gc-matched requires --genome")
+        from gkmsvm.negatives import generate_gc_matched_negatives
+
+        neg_seqs, neg_loci = generate_gc_matched_negatives(
+            args.input,
+            args.genome,
+            in_window=args.length or TRAIN_LENGTH,
+            ratio=args.ratio,
+            gc_tol=args.gc_tol,
+            max_n_frac=args.max_n_frac,
+            exclude_loci=args.exclude,
+            seed=args.seed,
+            return_loci=True,
+        )
+        records = list(zip(neg_loci["name"].tolist(), neg_seqs))
+        write_fasta(records, args.output)
+        if args.output_bed:
+            with open(args.output_bed, "w") as f:
+                for c, s, e, nm in zip(
+                    neg_loci["chrom"],
+                    neg_loci["start"],
+                    neg_loci["end"],
+                    neg_loci["name"],
+                ):
+                    f.write(f"{c}\t{int(s)}\t{int(e)}\t{nm}\n")
+        print(
+            f"Generated {len(neg_seqs)} GC-matched negatives -> {args.output}",
+            file=sys.stderr,
+        )
+        return
+
+    from gkmsvm.negatives import dinuc_shuffle
+
+    if args.genome:
+        from gkmsvm.fasta import loci_sequences, read_loci
+
+        loci = read_loci(args.input)
+        seqs, mask = loci_sequences(
+            loci, args.genome, in_window=args.length or TRAIN_LENGTH
+        )
+        names = list(loci["name"][mask])
+    else:
+        from gkmsvm.fasta import read_fasta
+
+        recs = read_fasta(args.input)
+        names = [nm for nm, _ in recs]
+        seqs = [s for _, s in recs]
+
+    shuf = dinuc_shuffle(
+        seqs,
+        n_shuffles=args.n_shuffles,
+        seed=args.seed,
+        allow_other_bases=args.allow_other_bases,
+    )
+    out_names = (
+        [f"{nm}_shuf" for nm in names]
+        if args.n_shuffles == 1
+        else [f"{nm}_shuf{r + 1}" for r in range(args.n_shuffles) for nm in names]
+    )
+    write_fasta(list(zip(out_names, shuf)), args.output)
+    print(
+        f"Generated {len(shuf)} dinucleotide-shuffled negatives -> {args.output}",
+        file=sys.stderr,
+    )
 
 
 def cmd_import(args: argparse.Namespace) -> None:
@@ -517,6 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show progress.",
     )
+    _add_threads_arg(parser, root=True)
     sub = parser.add_subparsers(dest="command")
 
     # ── predict ──────────────────────────────────────────────────────
@@ -529,7 +788,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--batch-size", type=int, default=100, help="Batch size (default: 100)."
     )
+    p.add_argument(
+        "--no-header",
+        action="store_true",
+        help="Omit TSV header line (LS-GKM gkmpredict format).",
+    )
     _add_device_arg(p)
+    _add_threads_arg(p)
     _add_input_args(p, length_default="the model's SV length", variable_length=True)
 
     # ── train ────────────────────────────────────────────────────────
@@ -543,8 +808,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "-n",
         "--negatives",
-        required=True,
-        help="Negative sequences FASTA (BED/narrowPeak with --genome).",
+        default=None,
+        help="Negative sequences FASTA (BED/narrowPeak with --genome). "
+        "Optional if --dinuc-shuffle is given.",
+    )
+    p.add_argument(
+        "--dinuc-shuffle",
+        action="store_true",
+        help="Generate dinucleotide-shuffled negatives from the positives.",
     )
     p.add_argument(
         "-w",
@@ -575,7 +846,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "-o", "--output", required=True, help="Output .npz file (scores + names)."
     )
+    p.add_argument(
+        "--batch-size", type=int, default=None, help="Batch size (default: auto)."
+    )
     _add_device_arg(p)
+    _add_threads_arg(p)
     _add_input_args(
         p,
         length_default="the model's SV length (when records differ in length)",
@@ -595,7 +870,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         required=True,
-        help="Attributions .npz file (hypothetical, [B,4,L] as arr_0).",
+        help="Attributions .npz file ([B,4,L] as arr_0).",
     )
     p.add_argument(
         "-s",
@@ -603,7 +878,17 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Sequences .npz file (one-hot, [B,4,L] as arr_0).",
     )
+    p.add_argument(
+        "--mode",
+        default="hypothetical",
+        choices=["importance", "hypothetical", "perturbation"],
+        help="Attribution mode (default: hypothetical).",
+    )
+    p.add_argument(
+        "--batch-size", type=int, default=50, help="Batch size (default: 50)."
+    )
     _add_device_arg(p)
+    _add_threads_arg(p)
     _add_input_args(
         p,
         length_default="the model's SV length (when records differ in length)",
@@ -612,12 +897,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ── deltasvm ─────────────────────────────────────────────────────
     p = sub.add_parser("deltasvm", help="Score sequences with deltaSVM weights.")
-    p.add_argument("-w", "--weights", required=True, help="DeltaSVM weight file.")
+    p.add_argument(
+        "-w", "--weights", required=True, help="DeltaSVM weight file (.txt or .npz)."
+    )
     _add_input_arg(p)
     p.add_argument("-o", "--output", default=None, help="Output TSV (default: stdout).")
-    p.add_argument("-l", type=int, required=True, help="L-mer window length.")
+    p.add_argument(
+        "-l",
+        type=int,
+        default=None,
+        help="L-mer window length (required for text weight files; read from .npz).",
+    )
     p.add_argument("--no-rc", action="store_true", help="Disable reverse complement.")
+    p.add_argument(
+        "--no-header",
+        action="store_true",
+        help="Omit TSV header line.",
+    )
     _add_device_arg(p)
+    _add_threads_arg(p)
     _add_input_args(
         p,
         length_default="none: records must share a length, or give --length",
@@ -632,7 +930,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "-m", "--model", required=True, help="Model file (.npz or .model.txt)."
     )
-    p.add_argument("-o", "--output", required=True, help="Output DeltaSVM weight file.")
+    p.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="Output DeltaSVM weight file (.txt or .npz).",
+    )
     p.add_argument(
         "--query-norm",
         action="store_true",
@@ -640,6 +943,7 @@ def build_parser() -> argparse.ArgumentParser:
         "l-mer minus bias, as lsgkm deltaSVM weights; implied for RBF).",
     )
     _add_device_arg(p)
+    _add_threads_arg(p)
 
     # ── score-variants ──────────────────────────────────────────────
     p = sub.add_parser(
@@ -647,8 +951,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Score variant effects (kernel score delta or GkmExplain mutation impact).",
     )
     p.add_argument("-m", "--model", required=True, help="Model file.")
-    p.add_argument("--ref", required=True, help="Reference sequences FASTA.")
-    p.add_argument("--alt", required=True, help="Alternate sequences FASTA.")
+    p.add_argument("--ref", default=None, help="Reference sequences FASTA.")
+    p.add_argument("--alt", default=None, help="Alternate sequences FASTA.")
+    p.add_argument(
+        "-i",
+        "--input",
+        default=None,
+        help="Variants VCF (.vcf/.vcf.gz) or TSV (chrom pos ref alt [name]), "
+        "used with --genome.",
+    )
     p.add_argument("-o", "--output", default=None, help="Output TSV (default: stdout).")
     p.add_argument(
         "--method",
@@ -657,12 +968,90 @@ def build_parser() -> argparse.ArgumentParser:
         help="kernel: score(alt) - score(ref); gkmexplain: mutation impact "
         "(lsgkm gkmexplain -m 5). Default: kernel.",
     )
+    p.add_argument(
+        "--batch-size", type=int, default=None, help="Batch size (default: auto)."
+    )
+    p.add_argument(
+        "--no-header",
+        action="store_true",
+        help="Omit TSV header line.",
+    )
     _add_device_arg(p)
+    _add_threads_arg(p)
     _add_input_args(
         p,
         length_default="the model's SV length (when records differ in length)",
-        genome=False,
+        genome=True,
         variable_length=True,
+    )
+
+    # ── negatives ────────────────────────────────────────────────────
+    p = sub.add_parser(
+        "negatives",
+        help="Generate negative sequences (dinucleotide shuffle or GC-matched genomic).",
+    )
+    _add_input_arg(p)
+    p.add_argument(
+        "-o", "--output", required=True, help="Output negative sequences FASTA (.fa/.fa.gz)."
+    )
+    p.add_argument(
+        "--method",
+        default="dinuc-shuffle",
+        choices=["dinuc-shuffle", "gc-matched"],
+        help="Negative generation method (default: dinuc-shuffle).",
+    )
+    p.add_argument(
+        "--genome",
+        default=None,
+        help="Genome FASTA (required for gc-matched; optional for dinuc-shuffle on BED).",
+    )
+    p.add_argument(
+        "--length",
+        type=int,
+        default=TRAIN_LENGTH,
+        help=f"Window length in bp for BED/gc-matched inputs (default: {TRAIN_LENGTH}).",
+    )
+    p.add_argument(
+        "--n-shuffles",
+        type=int,
+        default=1,
+        help="Number of shuffled copies per sequence (dinuc-shuffle; default: 1).",
+    )
+    p.add_argument(
+        "--ratio",
+        type=float,
+        default=1.0,
+        help="Target negatives per positive (gc-matched; default: 1.0).",
+    )
+    p.add_argument(
+        "--gc-tol",
+        type=float,
+        default=0.02,
+        help="GC-content bin width (gc-matched; default: 0.02).",
+    )
+    p.add_argument(
+        "--max-n-frac",
+        type=float,
+        default=0.05,
+        help="Max non-ACGT fraction per negative window (gc-matched; default: 0.05).",
+    )
+    p.add_argument(
+        "--exclude",
+        default=None,
+        help="Optional BED file of regions to exclude (e.g. blacklist, gc-matched).",
+    )
+    p.add_argument(
+        "--output-bed",
+        default=None,
+        help="Optional BED file of sampled negative loci (gc-matched).",
+    )
+    p.add_argument(
+        "--seed", type=int, default=None, help="Random seed for reproducibility."
+    )
+    p.add_argument(
+        "--allow-other-bases",
+        action="store_true",
+        help="Read non-ACGTN letters as N (dinuc-shuffle).",
     )
 
     # ── import ───────────────────────────────────────────────────────
@@ -712,6 +1101,11 @@ def main(argv: list[str] | None = None) -> None:
         parser.print_help()
         sys.exit(1)
 
+    if getattr(args, "threads", None) is not None:
+        from gkmsvm._threading import set_num_threads
+
+        set_num_threads(args.threads)
+
     dispatch = {
         "predict": cmd_predict,
         "train": cmd_train,
@@ -721,6 +1115,7 @@ def main(argv: list[str] | None = None) -> None:
         "deltasvm": cmd_deltasvm,
         "to-deltasvm": cmd_to_deltasvm,
         "score-variants": cmd_score_variants,
+        "negatives": cmd_negatives,
         "import": cmd_import,
     }
     dispatch[args.command](args)

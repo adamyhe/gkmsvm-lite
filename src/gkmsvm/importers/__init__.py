@@ -108,6 +108,7 @@ def build_model(
         bias=bias,
         kernel_type=kernel_type,
         kernel_params=kernel_params,
+        svm_type=header.get("svm_type", "c_svc"),
         sv_chunk_size=sv_chunk_size,
         device=device,
     )

@@ -180,11 +180,29 @@ class TestTrainGkmsvm:
             n_components=20,
             device="cpu",
         )
-        assert model.num_support_vectors > 0
+        assert 0 < model.num_support_vectors <= 20
 
         x = _random_onehot(5, 20, rng)
         scores = model(x)
         assert scores.shape == (5, 1)
+
+        # SVR with Nyström also returns <= n_components landmark SVs
+        from gkmsvm.train import train_gkmsvr
+
+        svr_nys = train_gkmsvr(
+            pos + neg,
+            rng.normal(size=60),
+            kernel_type="direct",
+            l=7,
+            k=5,
+            C=1.0,
+            epsilon=0.1,
+            solver="nystrom",
+            n_components=15,
+            device="cpu",
+        )
+        assert 0 < svr_nys.num_support_vectors <= 15
+        assert svr_nys(x).shape == (5, 1)
 
     def test_smo_solver(self):
         rng = np.random.default_rng(42)
@@ -461,3 +479,167 @@ def test_darwin_available_memory():
     total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     assert 0 < got <= total
     assert train._available_memory(np) == got
+
+
+class TestCrossValidation:
+    def test_cross_val_gkmsvm_matches_manual_per_fold(self):
+        """libsvm 1-Gram CV matches manual per-fold train_gkmsvm predictions."""
+        import random
+        from gkmsvm.train import cross_val_gkmsvm
+
+        rng = random.Random(101)
+        pos = ["".join(rng.choice("ACGT") for _ in range(30)) for _ in range(18)]
+        neg = ["".join(rng.choice("ACGT") for _ in range(30)) for _ in range(18)]
+        # Plant a strong motif in positives so AUROC is high
+        pos = [s[:10] + "GATAAG" + s[16:] for s in pos]
+
+        kw = dict(kernel_type="estimated", l=6, k=4, d=2, C=1.0, device="cpu")
+        cv = cross_val_gkmsvm(
+            pos, neg, n_folds=3, random_state=7, return_models=True, **kw
+        )
+        assert cv["predictions"].shape == (36,)
+        assert cv["labels"].shape == (36,)
+        assert cv["folds"].shape == (36,)
+        assert cv["auroc"] > 0.9
+        assert cv["auprc"] > 0.9
+        assert len(cv["fold_auroc"]) == 3
+        assert len(cv["models"]) == 3
+
+        all_seqs = pos + neg
+        y = cv["labels"]
+        for f in range(3):
+            tr = cv["folds"] != f
+            va = cv["folds"] == f
+            tr_pos = [all_seqs[i] for i in range(len(all_seqs)) if tr[i] and y[i] == 1]
+            tr_neg = [all_seqs[i] for i in range(len(all_seqs)) if tr[i] and y[i] == -1]
+            va_seqs = [all_seqs[i] for i in range(len(all_seqs)) if va[i]]
+            manual = train_gkmsvm(tr_pos, tr_neg, **kw)
+            manual_preds = np.asarray(manual(va_seqs)).ravel()
+            np.testing.assert_allclose(
+                cv["predictions"][va], manual_preds, rtol=1e-6, atol=1e-8
+            )
+            model_preds = np.asarray(cv["models"][f](va_seqs)).ravel()
+            np.testing.assert_allclose(
+                cv["predictions"][va], model_preds, rtol=1e-6, atol=1e-8
+            )
+
+    @pytest.mark.parametrize("solver", ["smo", "nystrom"])
+    def test_cross_val_gkmsvm_other_solvers_and_mixed_lengths(self, solver):
+        import random
+        from gkmsvm.train import cross_val_gkmsvm
+
+        rng = random.Random(202)
+        pos = [
+            "".join(rng.choice("ACGT") for _ in range(rng.randint(25, 40)))
+            for _ in range(15)
+        ]
+        neg = [
+            "".join(rng.choice("ACGT") for _ in range(rng.randint(25, 40)))
+            for _ in range(15)
+        ]
+        cv = cross_val_gkmsvm(
+            pos,
+            neg,
+            n_folds=3,
+            kernel_type="estimated",
+            l=6,
+            k=4,
+            d=2,
+            solver=solver,
+            n_components=20,
+            random_state=3,
+            device="cpu",
+        )
+        assert cv["predictions"].shape == (30,)
+        assert 0.0 <= cv["auroc"] <= 1.0
+        assert 0.0 <= cv["auprc"] <= 1.0
+
+    def test_cross_val_gkmsvr_matches_manual_per_fold(self):
+        import random
+        from gkmsvm.train import cross_val_gkmsvr, train_gkmsvr
+
+        rng = random.Random(303)
+        seqs = ["".join(rng.choice("ACGT") for _ in range(30)) for _ in range(24)]
+        y = np.array([s.count("CG") + 0.1 * i for i, s in enumerate(seqs)])
+        kw = dict(
+            kernel_type="estimated", l=6, k=4, d=2, C=1.0, epsilon=0.1, device="cpu"
+        )
+        cv = cross_val_gkmsvr(
+            seqs, y, n_folds=3, random_state=5, return_models=True, **kw
+        )
+        assert cv["predictions"].shape == (24,)
+        assert np.isfinite(cv["r"]) and np.isfinite(cv["r2"]) and cv["rmse"] >= 0.0
+        assert len(cv["models"]) == 3
+        for f in range(3):
+            tr = cv["folds"] != f
+            va = cv["folds"] == f
+            manual = train_gkmsvr(
+                [seqs[i] for i in range(24) if tr[i]], y[tr], **kw
+            )
+            manual_preds = np.asarray(manual([seqs[i] for i in range(24) if va[i]])).ravel()
+            np.testing.assert_allclose(
+                cv["predictions"][va], manual_preds, rtol=1e-6, atol=1e-8
+            )
+
+    def test_dinuc_shuffle_training_and_paired_cv_folds(self):
+        """neg_seqs='dinuc_shuffle' trains cleanly (uniform & variable length) and
+        keeps each positive paired with its shuffled copies in CV folds."""
+        import random
+        from gkmsvm.train import cross_val_gkmsvm
+
+        rng = random.Random(404)
+        pos = [
+            "".join(rng.choice("ACGT") for _ in range(rng.randint(28, 40)))
+            for _ in range(18)
+        ]
+        pos = [s[:10] + "GATAAG" + s[16:] for s in pos]
+
+        m1 = train_gkmsvm(
+            pos,
+            "dinuc_shuffle",
+            kernel_type="estimated",
+            l=6,
+            k=4,
+            d=2,
+            n_shuffles=2,
+            random_state=11,
+            device="cpu",
+        )
+        m2 = train_gkmsvm(
+            pos,
+            "dinuc_shuffle",
+            kernel_type="estimated",
+            l=6,
+            k=4,
+            d=2,
+            n_shuffles=2,
+            random_state=11,
+            device="cpu",
+        )
+        assert m1.num_support_vectors > 0
+        np.testing.assert_allclose(m1.coefficients, m2.coefficients)
+        assert m1.bias == pytest.approx(m2.bias)
+
+        with pytest.raises(TypeError, match="dinuc_shuffle"):
+            train_gkmsvm(pos, None, l=6, k=4, d=2, device="cpu")
+        with pytest.raises(ValueError, match="Unknown neg_seqs"):
+            train_gkmsvm(pos, "unknown", l=6, k=4, d=2, device="cpu")
+
+        cv = cross_val_gkmsvm(
+            pos,
+            "dinuc_shuffle",
+            n_folds=3,
+            n_shuffles=2,
+            kernel_type="estimated",
+            l=6,
+            k=4,
+            d=2,
+            random_state=13,
+            device="cpu",
+        )
+        n = len(pos)
+        assert cv["predictions"].shape == (3 * n,)
+        assert cv["auroc"] > 0.85
+        # Every positive and both of its shuffled copies must share the same fold
+        np.testing.assert_array_equal(cv["folds"][:n], cv["folds"][n : 2 * n])
+        np.testing.assert_array_equal(cv["folds"][:n], cv["folds"][2 * n : 3 * n])

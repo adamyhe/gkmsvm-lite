@@ -16,6 +16,7 @@ def save_npz(model, path: str | Path) -> None:
     """Save a GkmSVM model in native npz format."""
     metadata = {
         "bias": float(model.bias),
+        "svm_type": getattr(model, "svm_type", "c_svc"),
         "kernel_type": model.kernel_type,
         "kernel_params": model._kernel_params,
     }
@@ -82,6 +83,7 @@ def load_npz(path: str | Path, *, device: str = "cpu"):
         sv_lengths=data["sv_lengths"] if "sv_lengths" in data.files else None,
         coefficients=data["coefficients"],
         bias=metadata["bias"],
+        svm_type=metadata.get("svm_type", "c_svc"),
         kernel_type=metadata["kernel_type"],
         kernel_params=metadata["kernel_params"],
         sv_chunk_size=metadata.get("sv_chunk_size"),
@@ -99,8 +101,9 @@ def save_lsgkm(model, path: str | Path) -> None:
     n_pos = int((coefs > 0).sum())
     n_neg = int((coefs <= 0).sum())
 
+    svm_type = getattr(model, "svm_type", "c_svc")
     lines = []
-    lines.append("svm_type c_svc")
+    lines.append(f"svm_type {svm_type}")
     lines.append(f"kernel_type {model.kernel_type}")
     lines.append(f"L {params['L']}")
     lines.append(f"k {params['k']}")
@@ -120,8 +123,9 @@ def save_lsgkm(model, path: str | Path) -> None:
     lines.append("nr_class 2")
     lines.append(f"total_sv {len(coefs)}")
     lines.append(f"rho {-model.bias}")
-    lines.append("label 1 -1")
-    lines.append(f"nr_sv {n_pos} {n_neg}")
+    if svm_type != "epsilon_svr":
+        lines.append("label 1 -1")
+        lines.append(f"nr_sv {n_pos} {n_neg}")
     lines.append("SV")
 
     lengths = model.sv_lengths

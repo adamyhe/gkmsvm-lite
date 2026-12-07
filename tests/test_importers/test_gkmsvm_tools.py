@@ -124,3 +124,17 @@ def test_malformed_alpha_file(tmp_path):
         load_classic_model(alpha)
     with pytest.raises(ValueError, match="give svseq_path"):
         load_classic_model(tmp_path / "alphas.txt")
+
+
+def test_gzipped_classic_model_auto_locates_svseq(tmp_path):
+    import gzip
+
+    alpha = tmp_path / "m_svalpha.out.gz"
+    svseq = tmp_path / "m_svseq.fa.gz"
+    with gzip.open(alpha, "wt") as f:
+        f.write("s1\t0.4\ns2\t-0.2\n")
+    with gzip.open(svseq, "wt") as f:
+        f.write(">s1\nACGTTGCAAGGTC\n>s2\nTTGACGATCGAAT\n")
+    model = load_classic_model(alpha, L=5, k=3)
+    assert model.num_support_vectors == 2
+    np.testing.assert_allclose(model.coefficients, [0.4, -0.2])

@@ -34,6 +34,8 @@ jobs:
         include:
           - os: ubuntu-latest
             archs: x86_64
+          - os: ubuntu-24.04-arm
+            archs: aarch64
           - os: macos-latest
             archs: "x86_64 arm64"
     steps:

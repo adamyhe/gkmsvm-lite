@@ -223,10 +223,11 @@ _SMO_CACHE_RAM_FRACTION = 0.25
 
 
 def auto_cache_columns(N: int) -> int:
-    """Column-cache size from available RAM: all N columns if they fit."""
+    """Column-cache size from available RAM: all N columns if they fit.
+    _csmo stores cached columns in float32 (4 bytes per entry, as LIBSVM)."""
     from gkmsvm.train import _available_memory
 
-    cols = int(_available_memory(np) * _SMO_CACHE_RAM_FRACTION // (8 * max(N, 1)))
+    cols = int(_available_memory(np) * _SMO_CACHE_RAM_FRACTION // (4 * max(N, 1)))
     return max(min(256, N), min(N, cols))
 
 

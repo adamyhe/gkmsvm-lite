@@ -101,6 +101,9 @@ def gkmexplain(
                 sv_chunk_size=model.sv_chunk_size,
             )
             model._sv_cache["cpu_model"] = cpu_model
+        # Share _explain_tables so tables built on MLX show up on model,
+        # survive device moves (model.cpu()), and are dropped by clear_caches()
+        cpu_model._explain_tables = model._explain_tables
         # (checked on every call, as on the model itself)
         cpu_model.use_lmer_index = model.use_lmer_index
         cpu_model.use_lmer_table = model.use_lmer_table
@@ -139,10 +142,18 @@ def _gkmexplain(model, x, lengths, resolved, batch_size, verbose, metal=False):
         table_a = _build_alpha_table(base._mismatch_table, l, d)
         table_b = _build_kappa_table(base._mismatch_table, l, d)
     min_matches = _explain_min_matches(table_a, table_b, l)
+    dmax = l - min_matches
+    n_windows = (
+        int(np.maximum(lengths - l + 1, 0).sum())
+        if lengths is not None
+        else B * max(seqlen - l + 1, 0)
+    )
+    table_dev = "mlx" if metal else ("cpu" if xp is np else "cuda")
     A = _explain_table(
         model,
-        B,
-        "cpu" if xp is np else "cuda",
+        n_windows,
+        dmax,
+        table_dev,
         table_a,
         table_b,
         is_perturbation,

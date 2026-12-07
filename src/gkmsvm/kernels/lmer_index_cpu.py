@@ -191,6 +191,104 @@ def _query_impact_cpu(
 
 
 @njit(inline="always")
+def _add_window_both(acc, delta, w, scale, offsets, ids, vals, masks, weights, n_lmers):
+    """acc[s] += scale * K_raw(w, s) and delta[s] -= scale * K_raw(w, s) in one
+    CSR scan (for differing reference windows in variant_delta/impact)."""
+    weighted = vals.shape[0] > 0
+    if np.int64(w) >= n_lmers:
+        return
+    for t in range(masks.shape[0]):
+        v = np.int64(w ^ masks[t])
+        wt = scale * weights[t]
+        for e in range(offsets[v], offsets[v + 1]):
+            s = ids[e]
+            val = wt * vals[e] if weighted else wt
+            acc[s] += val
+            delta[s] -= val
+
+
+@njit(parallel=True, cache=True, fastmath={"nsz", "arcp", "contract", "reassoc"})
+def _query_variant_delta_cpu(
+    bx,
+    offsets,
+    ids,
+    vals,
+    masks,
+    weights,
+    n_lmers,
+    wx,
+    inv_dr,
+    inv_da,
+    inv_ds,
+    coef,
+    gamma,
+    n_tasks,
+):
+    """[n] exact kernel variant delta score(alt) - score(ref) of rows
+    bx = [ref (n rows); alt (n rows)].
+
+    Shared windows are queried once into acc; differing windows query ref once
+    into (acc, -delta) and alt once into +delta. Total window queries per SNP
+    drop from 2W to W + l.
+    """
+    W = bx.shape[1]
+    n = bx.shape[0] // 2
+    S = inv_ds.shape[0]
+    rbf = not np.isnan(gamma)
+    floor = np.exp(-gamma) if rbf else 1.0
+    out = np.zeros(n)
+    for task in prange(n_tasks):
+        acc = np.zeros(S)
+        delta = np.zeros(S)
+        for b in range(task, n, n_tasks):
+            wr = wx[min(np.int64(b), wx.shape[0] - 1)]
+            wa = wx[min(np.int64(n + b), wx.shape[0] - 1)]
+            for i in range(W):
+                r = bx[b, i]
+                a = bx[n + b, i]
+                ar = wr[i] if wr.shape[0] > 0 else 1.0
+                aa = wa[i] if wa.shape[0] > 0 else 1.0
+                if r != a or ar != aa:
+                    _add_window_both(
+                        acc, delta, r, ar, offsets, ids, vals, masks, weights, n_lmers
+                    )
+                    _add_window(
+                        delta, a, aa, offsets, ids, vals, masks, weights, n_lmers
+                    )
+                else:
+                    _add_window(acc, r, ar, offsets, ids, vals, masks, weights, n_lmers)
+            dr = inv_dr[b]
+            da = inv_da[b]
+            total = 0.0
+            if rbf:
+                gr = gamma * dr
+                ga = gamma * da
+                for j in range(S):
+                    kr = acc[j]
+                    dk = delta[j]
+                    if kr != 0.0 or dk != 0.0:
+                        ka = kr + dk
+                        ds = inv_ds[j]
+                        fr = np.exp(gr * kr * ds) if kr != 0.0 else 1.0
+                        fa = np.exp(ga * ka * ds) if ka != 0.0 else 1.0
+                        total += coef[j] * (fa - fr)
+                        acc[j] = 0.0
+                        delta[j] = 0.0
+                total *= floor
+            else:
+                dd = da - dr
+                for j in range(S):
+                    kr = acc[j]
+                    dk = delta[j]
+                    if kr != 0.0 or dk != 0.0:
+                        total += coef[j] * (dk * da + kr * dd) * inv_ds[j]
+                        acc[j] = 0.0
+                        delta[j] = 0.0
+            out[b] = total
+    return out
+
+
+@njit(inline="always")
 def _add_hits(acc, row, sign, rowwt, offsets, ids, vals, masks, weights, n_lmers):
     """acc[s] += sign * K_raw(row, s) for the packed windows in row; rowwt: their
     window weights (empty: all 1)."""

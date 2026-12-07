@@ -49,3 +49,12 @@ def pin_threading_layer() -> str:
         return str(numba.threading_layer())
     except Exception:
         return "uninitialized"
+
+
+def set_num_threads(n: int) -> None:
+    """Set the number of CPU threads used by Numba parallel kernels."""
+    if n < 1:
+        raise ValueError(f"threads must be >= 1, got {n}")
+    import numba
+
+    numba.set_num_threads(n)

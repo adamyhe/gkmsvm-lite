@@ -104,6 +104,12 @@ class DeltaSVM(DeviceModel):
     def num_kmers(self) -> int:
         return int((self.weights != 0).sum())
 
+    def __repr__(self) -> str:
+        return (
+            f"DeltaSVM(l={self.l}, k={self.k}, include_rc={self.include_rc}, "
+            f"num_kmers={self.num_kmers}, device={self._device_name()!r})"
+        )
+
     def __call__(
         self,
         x,
@@ -224,16 +230,22 @@ class DeltaSVM(DeviceModel):
         ref: np.ndarray,
         alt: np.ndarray,
         *,
+        ref_lengths=None,
+        alt_lengths=None,
         verbose: bool = False,
     ) -> np.ndarray:
         """Compute variant effect scores as score(alt) - score(ref).
 
         Args:
-            ref: [B, 4, L] reference sequences.
-            alt: [B, 4, L] alternate sequences.
+            ref: [B, 4, L] reference sequences (or list of strings/arrays).
+            alt: [B, 4, L'] alternate sequences (or list of strings/arrays).
+            ref_lengths, alt_lengths: [B] lengths of padded ref/alt arrays
+                when sequences differ in length (indels).
             verbose: Show tqdm progress bar.
 
         Returns:
             [B, 1] score differences.
         """
-        return self(alt, verbose=verbose) - self(ref, verbose=verbose)
+        return self(alt, lengths=alt_lengths, verbose=verbose) - self(
+            ref, lengths=ref_lengths, verbose=verbose
+        )

@@ -1035,3 +1035,41 @@ class TestWeightedGPU:
         ref = compute_gram(kernel, X, chunk_size=16)
         got = compute_gram(kernel, cp.asarray(X), chunk_size=16)
         np.testing.assert_allclose(cp.asnumpy(got), ref, rtol=1e-10, atol=1e-12)
+
+    @pytest.mark.parametrize("kernel_type", ["gkm_esttrunc", "gkmrbf", "wgkm", "wgkmrbf"])
+    def test_variant_delta_matches_cpu(self, kernel_type):
+        """score_variants(method='kernel') via CUDA diff-window variant_delta matches CPU."""
+        from gkmsvm.inputs import as_batch
+
+        sv = self._seqs(40, 50, 19)
+        coef = np.random.default_rng(19).standard_normal(40)
+        model = GkmSVM(sv, coef, -0.1, kernel_type, WEIGHTED_PARAMS)
+        model.use_lmer_table = False
+
+        refs = _make_seqs(6, 50, seed=21)
+        alts = list(refs)
+        for i in (1, 2):
+            s = list(alts[i])
+            s[25] = "A" if s[25] != "A" else "G"
+            alts[i] = "".join(s)
+        alts[3] = refs[3][:25] + "AAA" + refs[3][25:]
+        alts[4] = refs[4][:25] + refs[4][28:]
+        alts[5] = _make_seqs(1, 50, seed=99)[0]
+
+        xr, lr = as_batch(refs)
+        xa, la = as_batch(alts)
+        cpu_delta = np.asarray(
+            model.score_variants(xr, xa, method="kernel", ref_lengths=lr, alt_lengths=la)
+        ).ravel()
+        model.cuda()
+        gpu_delta = cp.asnumpy(
+            model.score_variants(
+                cp.asarray(xr),
+                cp.asarray(xa),
+                method="kernel",
+                ref_lengths=lr,
+                alt_lengths=la,
+            )
+        ).ravel()
+        assert gpu_delta[0] == 0.0
+        np.testing.assert_allclose(gpu_delta, cpu_delta, rtol=1e-10, atol=1e-12)

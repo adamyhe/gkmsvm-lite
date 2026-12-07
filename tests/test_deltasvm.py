@@ -145,6 +145,21 @@ class TestDeltaSVMScoring:
         expected = model(alt) - model(ref)
         np.testing.assert_allclose(delta, expected, atol=1e-6)
 
+    def test_score_variants_variable_lengths(self):
+        from gkmsvm.inputs import as_batch
+
+        model = DeltaSVM(
+            np.random.RandomState(0).randn(64).astype(np.float64), l=5, k=3
+        )
+        assert "DeltaSVM(" in repr(model)
+        refs = ["ACGTACGTACGTACG", "TGCATGCATGCAT"]
+        alts = ["ACGTAAAACGTACGTACG", "TGCATGCAT"]
+        xr, lr = as_batch(refs)
+        xa, la = as_batch(alts)
+        delta = model.score_variants(xr, xa, ref_lengths=lr, alt_lengths=la)
+        expected = model(xa, lengths=la) - model(xr, lengths=lr)
+        np.testing.assert_allclose(delta, expected, atol=1e-12)
+
     def test_short_sequence(self):
         model = DeltaSVM(
             np.random.RandomState(0).randn(64).astype(np.float32), l=5, k=3
@@ -220,6 +235,15 @@ class TestDeltaSVMImporter:
 
         model = load_deltasvm_model(path, l=5)
         assert model.num_kmers == 2
+        assert model.weights.dtype == np.float64
+
+    def test_load_skips_tsv_header_line(self, tmp_path):
+        path = tmp_path / "headed.tsv"
+        path.write_text("sequence\tweight\nACG\t1.25\nTGA\t-0.75\n")
+        model = load_deltasvm_model(path, l=5)
+        assert model.num_kmers == 2
+        assert float(model.weights[_kmer_to_index("ACG")]) == pytest.approx(1.25)
+        assert float(model.weights[_kmer_to_index("TGA")]) == pytest.approx(-0.75)
 
     def test_invalid_base(self, tmp_path):
         path = tmp_path / "bad.txt"

@@ -47,6 +47,8 @@ def train_gkmsvm(
     gram_chunk_size: int = 1000,
     device: str = "auto",
     allow_other_bases: bool = False,
+    n_shuffles: int = 1,
+    random_state: int | None = 42,
     verbose: bool = False,
 ) -> GkmSVM:
     """Train a gapped k-mer SVM classifier on positive and negative sequences.
@@ -56,7 +58,13 @@ def train_gkmsvm(
             or an [N+, 4, L] array. Lengths may differ (LS-GKM trains on raw
             peaks that way); the main pipeline uses fixed windows
             (docs/design/variable-length.md).
-        neg_seqs: Negative sequences, as pos_seqs.
+        neg_seqs: Negative sequences, as ``pos_seqs``, or ``"dinuc_shuffle"``
+            to generate dinucleotide-shuffled negatives from ``pos_seqs``
+            (using ``random_state`` as the shuffle seed and ``n_shuffles``
+            copies per positive). Dinucleotide-shuffled negatives are suited to
+            motif discovery; for genomic peak classification or variant scoring
+            consider GC-matched genomic negatives
+            (:func:`gkmsvm.generate_gc_matched_negatives`).
         kernel_type: Kernel mode — alias, internal name, or -t integer.
         l: L-mer window length.
         k: Number of informative positions.
@@ -97,7 +105,13 @@ def train_gkmsvm(
         A trained GkmSVM model.
     """
     pos = _to_codes(pos_seqs, allow_other_bases)
-    neg = _to_codes(neg_seqs, allow_other_bases)
+    neg, _ = _resolve_negatives(
+        pos,
+        neg_seqs,
+        n_shuffles=n_shuffles,
+        allow_other_bases=allow_other_bases,
+        random_state=random_state,
+    )
     X, lengths = _concat([pos, neg])
     _check_lengths(X, lengths, l)
     X = _move_to_device(X, device, verbose)
@@ -125,6 +139,7 @@ def train_gkmsvm(
         smo_args={"cache_size": cache_size, "tol": tol, "max_iter": max_iter},
         lengths=lengths,
         pos_weight=pos_weight,
+        random_state=random_state,
     )
 
 
@@ -152,6 +167,7 @@ def train_gkmsvr(
     gram_chunk_size: int = 1000,
     device: str = "auto",
     allow_other_bases: bool = False,
+    random_state: int | None = 42,
     verbose: bool = False,
 ) -> GkmSVM:
     """Train a gapped k-mer SVR (epsilon-SVR) for regression.
@@ -226,12 +242,408 @@ def train_gkmsvr(
         verbose=verbose,
         smo_args={"cache_size": cache_size, "tol": tol, "max_iter": max_iter},
         lengths=lengths,
+        random_state=random_state,
     )
+
+
+def cross_val_gkmsvm(
+    pos_seqs,
+    neg_seqs,
+    *,
+    n_folds: int = 5,
+    kernel_type: str | int = "estimated",
+    l: int = 11,
+    k: int = 7,
+    d: int = 3,
+    C: float = 1.0,
+    pos_weight: float = 1.0,
+    gamma: float = 1.0,
+    M: int | None = None,
+    H: float | None = None,
+    include_rc: bool = True,
+    solver: str = "auto",
+    n_components: int | None = None,
+    cache_size: int | None = None,
+    tol: float = 1e-3,
+    max_iter: int = 10_000_000,
+    max_gram_gb: float | None = None,
+    sv_chunk_size: int | None = None,
+    gram_chunk_size: int = 1000,
+    device: str = "auto",
+    allow_other_bases: bool = False,
+    n_shuffles: int = 1,
+    random_state: int | None = 42,
+    return_models: bool = False,
+    verbose: bool = False,
+) -> dict:
+    """Stratified K-fold cross-validation for gkm-SVM classification (LS-GKM ``-x``).
+
+    ``neg_seqs`` may be ``"dinuc_shuffle"`` to generate ``n_shuffles``
+    dinucleotide-shuffled negatives per positive; in that mode each positive and
+    its shuffled copy(s) are placed in the same fold to prevent train/validation
+    leakage.
+
+    When ``solver`` resolves to ``"libsvm"``, the N x N Gram matrix is computed
+    once and sliced per fold, avoiding redundant kernel evaluations across folds.
+
+    Returns:
+        Dict with keys ``predictions`` ([N] out-of-fold decision values),
+        ``labels`` ([N] +1/-1), ``folds`` ([N] fold index 0..n_folds-1),
+        ``auroc``, ``auprc``, ``fold_auroc``, ``fold_auprc``, and (when
+        ``return_models=True``) ``models``.
+    """
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    from sklearn.model_selection import KFold, StratifiedKFold
+
+    if n_folds < 2:
+        raise ValueError(f"n_folds must be >= 2, got {n_folds}")
+    pos = _to_codes(pos_seqs, allow_other_bases)
+    neg, paired = _resolve_negatives(
+        pos,
+        neg_seqs,
+        n_shuffles=n_shuffles,
+        allow_other_bases=allow_other_bases,
+        random_state=random_state,
+    )
+    X_cpu, lengths = _concat([pos, neg])
+    _check_lengths(X_cpu, lengths, l)
+    n_pos = pos[0].shape[0]
+    y = np.array([1] * n_pos + [-1] * neg[0].shape[0])
+    N = X_cpu.shape[0]
+    _check_solver(solver)
+    if solver == "auto":
+        solver = _auto_solver(N, max_gram_gb)
+
+    if paired:
+        kf = KFold(n_splits=n_folds, shuffle=True, random_state=random_state)
+        splits = []
+        for tr_p, va_p in kf.split(np.zeros(n_pos)):
+            tr = np.concatenate(
+                [tr_p] + [n_pos + rep * n_pos + tr_p for rep in range(n_shuffles)]
+            )
+            va = np.concatenate(
+                [va_p] + [n_pos + rep * n_pos + va_p for rep in range(n_shuffles)]
+            )
+            splits.append((tr, va))
+    else:
+        skf = StratifiedKFold(
+            n_splits=n_folds, shuffle=True, random_state=random_state
+        )
+        splits = list(skf.split(np.zeros(N), y))
+    preds = np.empty(N, dtype=np.float64)
+    folds = np.empty(N, dtype=np.int64)
+    models = []
+
+    if solver == "libsvm":
+        from gkmsvm.gram import compute_gram
+
+        kernel, resolved_type, kernel_params = _build_kernel(
+            kernel_type, l, k, d, gamma, M, H, include_rc
+        )
+        X_dev = _move_to_device(X_cpu, device, verbose)
+        gram = np.empty((N, N), dtype=np.float64)
+        compute_gram(
+            kernel,
+            X_dev,
+            chunk_size=gram_chunk_size,
+            verbose=verbose,
+            out=gram,
+            lengths=lengths,
+        )
+        for fold_idx, (tr, va) in enumerate(splits):
+            clf = _fit_sklearn(
+                gram[np.ix_(tr, tr)],
+                y[tr],
+                C,
+                pos_weight=pos_weight,
+                tol=tol,
+                verbose=verbose,
+            )
+            sv_tr = tr[clf.support_]
+            coefs = clf.dual_coef_[0]
+            bias = float(clf.intercept_[0])
+            preds[va] = gram[np.ix_(va, sv_tr)] @ coefs + bias
+            folds[va] = fold_idx
+            if return_models:
+                sv_seqs = X_cpu[sv_tr]
+                sv_len = None
+                if lengths is not None:
+                    sv_len = lengths[sv_tr]
+                    sv_seqs = sv_seqs[:, : int(sv_len.max())]
+                models.append(
+                    GkmSVM(
+                        support_sequences=sv_seqs,
+                        coefficients=np.asarray(coefs, dtype=np.float64),
+                        bias=bias,
+                        kernel_type=resolved_type,
+                        kernel_params=kernel_params,
+                        svm_type="c_svc",
+                        sv_chunk_size=sv_chunk_size,
+                        sv_lengths=sv_len,
+                    )
+                )
+        del gram
+    else:
+        for fold_idx, (tr, va) in enumerate(splits):
+            X_tr = _move_to_device(X_cpu[tr], device, verbose)
+            len_tr = None if lengths is None else lengths[tr]
+            if len_tr is not None:
+                X_tr = X_tr[:, : int(len_tr.max())]
+            model = _fit(
+                X_tr,
+                y[tr],
+                solver,
+                C=C,
+                kernel_type=kernel_type,
+                l=l,
+                k=k,
+                d=d,
+                gamma=gamma,
+                M=M,
+                H=H,
+                include_rc=include_rc,
+                n_components=n_components,
+                gram_chunk_size=gram_chunk_size,
+                sv_chunk_size=sv_chunk_size,
+                verbose=verbose,
+                smo_args={"cache_size": cache_size, "tol": tol, "max_iter": max_iter},
+                lengths=len_tr,
+                pos_weight=pos_weight,
+                random_state=random_state,
+            )
+            len_va = None if lengths is None else lengths[va]
+            preds[va] = to_cpu(model(X_cpu[va], lengths=len_va)).ravel()
+            folds[va] = fold_idx
+            if return_models:
+                models.append(model)
+
+    y_bin = (y > 0).astype(int)
+    fold_auroc = [float(roc_auc_score(y_bin[va], preds[va])) for _, va in splits]
+    fold_auprc = [
+        float(average_precision_score(y_bin[va], preds[va])) for _, va in splits
+    ]
+    out = {
+        "predictions": preds,
+        "labels": y,
+        "folds": folds,
+        "auroc": float(roc_auc_score(y_bin, preds)),
+        "auprc": float(average_precision_score(y_bin, preds)),
+        "fold_auroc": fold_auroc,
+        "fold_auprc": fold_auprc,
+    }
+    if return_models:
+        out["models"] = models
+    return out
+
+
+def cross_val_gkmsvr(
+    sequences,
+    labels,
+    *,
+    n_folds: int = 5,
+    kernel_type: str | int = "estimated",
+    l: int = 11,
+    k: int = 7,
+    d: int = 3,
+    C: float = 1.0,
+    epsilon: float = 0.1,
+    gamma: float = 1.0,
+    M: int | None = None,
+    H: float | None = None,
+    include_rc: bool = True,
+    solver: str = "auto",
+    n_components: int | None = None,
+    cache_size: int | None = None,
+    tol: float = 1e-3,
+    max_iter: int = 10_000_000,
+    max_gram_gb: float | None = None,
+    sv_chunk_size: int | None = None,
+    gram_chunk_size: int = 1000,
+    device: str = "auto",
+    allow_other_bases: bool = False,
+    random_state: int | None = 42,
+    return_models: bool = False,
+    verbose: bool = False,
+) -> dict:
+    """K-fold cross-validation for gkm-SVR regression.
+
+    When ``solver`` resolves to ``"libsvm"``, the N x N Gram matrix is computed
+    once and sliced per fold.
+
+    Returns:
+        Dict with keys ``predictions``, ``labels``, ``folds``, ``r`` (Pearson),
+        ``r2``, ``rmse``, ``fold_r``, ``fold_rmse``, and (when
+        ``return_models=True``) ``models``.
+    """
+    from sklearn.model_selection import KFold
+
+    if n_folds < 2:
+        raise ValueError(f"n_folds must be >= 2, got {n_folds}")
+    _check_solver(solver)
+    X_cpu, lengths = _to_codes(sequences, allow_other_bases)
+    _check_lengths(X_cpu, lengths, l)
+    y = np.asarray(labels, dtype=np.float64)
+    N = X_cpu.shape[0]
+    if y.shape[0] != N:
+        raise ValueError(
+            f"Number of labels ({y.shape[0]}) must match number of sequences ({N})"
+        )
+    if solver == "auto":
+        solver = _auto_solver(N, max_gram_gb)
+
+    kf = KFold(n_splits=n_folds, shuffle=True, random_state=random_state)
+    splits = list(kf.split(np.zeros(N)))
+    preds = np.empty(N, dtype=np.float64)
+    folds = np.empty(N, dtype=np.int64)
+    models = []
+
+    if solver == "libsvm":
+        from gkmsvm.gram import compute_gram
+
+        kernel, resolved_type, kernel_params = _build_kernel(
+            kernel_type, l, k, d, gamma, M, H, include_rc
+        )
+        X_dev = _move_to_device(X_cpu, device, verbose)
+        gram = np.empty((N, N), dtype=np.float64)
+        compute_gram(
+            kernel,
+            X_dev,
+            chunk_size=gram_chunk_size,
+            verbose=verbose,
+            out=gram,
+            lengths=lengths,
+        )
+        for fold_idx, (tr, va) in enumerate(splits):
+            clf = _fit_sklearn(
+                gram[np.ix_(tr, tr)],
+                y[tr],
+                C,
+                epsilon=epsilon,
+                tol=tol,
+                verbose=verbose,
+            )
+            sv_tr = tr[clf.support_]
+            coefs = clf.dual_coef_[0]
+            bias = float(clf.intercept_[0])
+            preds[va] = gram[np.ix_(va, sv_tr)] @ coefs + bias
+            folds[va] = fold_idx
+            if return_models:
+                sv_seqs = X_cpu[sv_tr]
+                sv_len = None
+                if lengths is not None:
+                    sv_len = lengths[sv_tr]
+                    sv_seqs = sv_seqs[:, : int(sv_len.max())]
+                models.append(
+                    GkmSVM(
+                        support_sequences=sv_seqs,
+                        coefficients=np.asarray(coefs, dtype=np.float64),
+                        bias=bias,
+                        kernel_type=resolved_type,
+                        kernel_params=kernel_params,
+                        svm_type="epsilon_svr",
+                        sv_chunk_size=sv_chunk_size,
+                        sv_lengths=sv_len,
+                    )
+                )
+        del gram
+    else:
+        for fold_idx, (tr, va) in enumerate(splits):
+            X_tr = _move_to_device(X_cpu[tr], device, verbose)
+            len_tr = None if lengths is None else lengths[tr]
+            if len_tr is not None:
+                X_tr = X_tr[:, : int(len_tr.max())]
+            model = _fit(
+                X_tr,
+                y[tr],
+                solver,
+                C=C,
+                epsilon=epsilon,
+                kernel_type=kernel_type,
+                l=l,
+                k=k,
+                d=d,
+                gamma=gamma,
+                M=M,
+                H=H,
+                include_rc=include_rc,
+                n_components=n_components,
+                gram_chunk_size=gram_chunk_size,
+                sv_chunk_size=sv_chunk_size,
+                verbose=verbose,
+                smo_args={"cache_size": cache_size, "tol": tol, "max_iter": max_iter},
+                lengths=len_tr,
+                random_state=random_state,
+            )
+            len_va = None if lengths is None else lengths[va]
+            preds[va] = to_cpu(model(X_cpu[va], lengths=len_va)).ravel()
+            folds[va] = fold_idx
+            if return_models:
+                models.append(model)
+
+    def _pearson(a, b):
+        if np.std(a) == 0 or np.std(b) == 0:
+            return float("nan")
+        return float(np.corrcoef(a, b)[0, 1])
+
+    def _rmse(a, b):
+        return float(np.sqrt(np.mean((a - b) ** 2)))
+
+    ss_res = float(np.sum((y - preds) ** 2))
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+    out = {
+        "predictions": preds,
+        "labels": y,
+        "folds": folds,
+        "r": _pearson(y, preds),
+        "r2": float(r2),
+        "rmse": _rmse(y, preds),
+        "fold_r": [_pearson(y[va], preds[va]) for _, va in splits],
+        "fold_rmse": [_rmse(y[va], preds[va]) for _, va in splits],
+    }
+    if return_models:
+        out["models"] = models
+    return out
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _resolve_negatives(
+    pos: tuple[np.ndarray, np.ndarray | None],
+    neg_seqs,
+    *,
+    n_shuffles: int,
+    allow_other_bases: bool,
+    random_state: int | None,
+) -> tuple[tuple[np.ndarray, np.ndarray | None], bool]:
+    """Encode ``neg_seqs`` or generate dinuc-shuffled negatives from ``pos``.
+
+    Returns ``((codes, lengths), paired)`` where ``paired`` is True when
+    negatives were generated from ``pos`` via ``neg_seqs="dinuc_shuffle"``.
+    """
+    if isinstance(neg_seqs, str):
+        if neg_seqs == "dinuc_shuffle":
+            from gkmsvm.negatives import dinuc_shuffle_codes
+
+            return (
+                dinuc_shuffle_codes(
+                    pos[0], pos[1], n_shuffles=n_shuffles, seed=random_state
+                ),
+                True,
+            )
+        raise ValueError(
+            f"Unknown neg_seqs option {neg_seqs!r}; pass negative sequences "
+            "or 'dinuc_shuffle'."
+        )
+    if neg_seqs is None:
+        raise TypeError(
+            "neg_seqs cannot be None; pass negative sequences or "
+            "neg_seqs='dinuc_shuffle'."
+        )
+    return _to_codes(neg_seqs, allow_other_bases), False
 
 
 def _check_solver(solver: str) -> None:
@@ -252,7 +664,7 @@ def _auto_solver(N: int, max_gram_gb: float | None) -> str:
     warnings.warn(
         f"Gram matrix ({gram_gb:.1f} GB) does not fit in memory — falling back to "
         f"column-cached SMO, which is slower than a precomputed Gram. Consider "
-        f"downsampling or solver='nystrom' for faster approximate training.",
+        f"downsampling or solver='nystrom' for faster, O(N*m)-memory approximate training.",
         stacklevel=3,
     )
     return "smo"
@@ -339,6 +751,7 @@ def _fit(
     smo_args=None,
     lengths=None,
     pos_weight=1.0,
+    random_state=42,
 ) -> GkmSVM:
     """Train with `solver` ("libsvm", "nystrom" or "smo") and build the model.
     lengths: [N] sequence lengths when they differ (X padded to the longest)."""
@@ -384,30 +797,45 @@ def _fit(
             )
         sv_idx = np.flatnonzero(np.abs(coefs) > 1e-10)
         coefs = coefs[sv_idx]
+    elif solver == "nystrom":
+        sv_idx, coefs, bias = _fit_nystrom(
+            kernel,
+            X,
+            y,
+            C=C,
+            epsilon=epsilon,
+            pos_weight=pos_weight,
+            n_components=n_components,
+            chunk_size=gram_chunk_size,
+            tol=smo_args["tol"] if smo_args else 1e-3,
+            max_iter=smo_args["max_iter"] if smo_args else 20_000,
+            random_state=random_state,
+            verbose=verbose,
+            lengths=lengths,
+        )
     else:
-        if solver == "nystrom":
-            gram = _nystrom_gram(
-                kernel, X, n_components, gram_chunk_size, verbose, lengths
-            )
-        else:
-            from gkmsvm.gram import compute_gram
+        from gkmsvm.gram import compute_gram
 
-            N = X.shape[0]
-            gram = np.empty((N, N), dtype=np.float64)  # host RAM; tiles on X's device
-            if verbose:
-                print(
-                    f"Computing {N}x{N} Gram matrix ({N * N:,} kernel evaluations)..."
-                )
-            compute_gram(
-                kernel,
-                X,
-                chunk_size=gram_chunk_size,
-                verbose=verbose,
-                out=gram,
-                lengths=lengths,
-            )
+        N = X.shape[0]
+        gram = np.empty((N, N), dtype=np.float64)  # host RAM; tiles on X's device
+        if verbose:
+            print(f"Computing {N}x{N} Gram matrix ({N * N:,} kernel evaluations)...")
+        compute_gram(
+            kernel,
+            X,
+            chunk_size=gram_chunk_size,
+            verbose=verbose,
+            out=gram,
+            lengths=lengths,
+        )
         clf = _fit_sklearn(
-            gram, y, C, epsilon=epsilon, verbose=verbose, pos_weight=pos_weight
+            gram,
+            y,
+            C,
+            epsilon=epsilon,
+            verbose=verbose,
+            pos_weight=pos_weight,
+            tol=smo_args["tol"] if smo_args else 1e-3,
         )
         del gram
         sv_idx, coefs, bias = clf.support_, clf.dual_coef_[0], float(clf.intercept_[0])
@@ -429,37 +857,57 @@ def _fit(
         bias=bias,
         kernel_type=kernel_type,
         kernel_params=kernel_params,
+        svm_type="epsilon_svr" if epsilon is not None else "c_svc",
         sv_chunk_size=sv_chunk_size,
         sv_lengths=sv_lengths,
     )
 
 
-def _fit_sklearn(gram, y, C, *, epsilon=None, verbose=False, pos_weight=1.0):
+def _fit_sklearn(
+    gram, y, C, *, epsilon=None, verbose=False, pos_weight=1.0, tol=1e-3
+):
     """Fit SVC or SVR with a precomputed kernel matrix; SVC's positives get C
     pos_weight * C."""
     from sklearn.svm import SVC, SVR
 
     if epsilon is not None:
-        clf = SVR(C=C, epsilon=epsilon, kernel="precomputed")
+        clf = SVR(C=C, epsilon=epsilon, tol=tol, kernel="precomputed")
     else:
         weights = None if pos_weight == 1.0 else {1: pos_weight}
-        clf = SVC(C=C, kernel="precomputed", class_weight=weights)
+        clf = SVC(C=C, tol=tol, kernel="precomputed", class_weight=weights)
     if verbose:
         print(f"Fitting {type(clf).__name__} with sklearn...")
     clf.fit(gram, y)
     return clf
 
 
-def _nystrom_gram(
-    kernel, X, n_components, chunk_size, verbose, lengths=None
-) -> np.ndarray:
-    """N x N Nystrom approximation of the Gram matrix from m landmarks.
+def _fit_nystrom(
+    kernel,
+    X,
+    y,
+    *,
+    C: float,
+    epsilon: float | None,
+    pos_weight: float,
+    n_components: int | None,
+    chunk_size: int,
+    tol: float,
+    max_iter: int,
+    random_state: int | None,
+    verbose: bool,
+    lengths=None,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """O(N * m) memory Nyström SVM/SVR over m landmark sequences.
 
-    Computes K_mm (m x m) and K_nm (N x m) exactly, then K ~ K_nm K_mm^+ K_mn,
-    so kernel evaluations cost O(N m) instead of O(N^2). The solver still
-    sees a dense N x N matrix. The trained model scores with the exact
-    kernel; the approximation only affects training.
+    Computes K_mm (m x m) and K_nm (N x m), maps samples into the r-dimensional
+    Nyström feature space Z = K_nm @ M (M = U_r Lambda_r^{-1/2}), and fits a
+    linear SVM/SVR directly on Z (no N x N matrix). Mapping the linear weights
+    back via c = M @ w gives a compact model with at most m support vectors
+    (the landmarks) whose exact-kernel score sum_j c_j K(x, L_j) + b equals
+    z(x)^T w + b identically.
     """
+    from sklearn.svm import LinearSVC, LinearSVR
+
     from gkmsvm.gram import compute_gram
 
     N = X.shape[0]
@@ -469,7 +917,8 @@ def _nystrom_gram(
     if verbose:
         print(f"Nyström approximation: {m} landmarks from {N} samples")
 
-    landmark_idx = np.sort(np.random.RandomState(42).choice(N, size=m, replace=False))
+    rng = np.random.RandomState(random_state)
+    landmark_idx = np.sort(rng.choice(N, size=m, replace=False))
     X_cpu = to_cpu(X)
     if is_mlx(X):
         X_landmarks = to_mlx(X_cpu[landmark_idx])
@@ -500,18 +949,52 @@ def _nystrom_gram(
         y_lengths=lm_lengths,
     )
 
-    # Features phi = K_nm U L^-1/2 over the well-conditioned eigenpairs of K_mm
+    # Transform M = U_r Lambda_r^{-1/2} over well-conditioned eigenpairs of K_mm
     eigenvalues, U = np.linalg.eigh(K_mm)
     valid = eigenvalues > max(1e-10, eigenvalues.max() * 1e-8)
     if verbose:
         print(f"Effective rank: {int(valid.sum())}/{m}")
-    features = (K_nm @ U[:, valid]) / np.sqrt(eigenvalues[valid])[None, :]
+    M = U[:, valid] / np.sqrt(eigenvalues[valid])[None, :]
+    features = K_nm @ M
     del K_nm, K_mm, U
 
-    gram = np.empty((N, N), dtype=np.float64)
-    for i in range(0, N, chunk_size):
-        gram[i : i + chunk_size] = features[i : i + chunk_size] @ features.T
-    return gram
+    lin_max_iter = min(max_iter, 50_000)
+    if epsilon is not None:
+        clf = LinearSVR(
+            C=C,
+            epsilon=epsilon,
+            loss="epsilon_insensitive",
+            dual=True,
+            intercept_scaling=5.0,
+            tol=min(tol, 1e-4),
+            max_iter=lin_max_iter,
+            random_state=random_state,
+        )
+        clf.fit(features, y)
+        w = clf.coef_.ravel()
+    else:
+        weights = None if pos_weight == 1.0 else {1: pos_weight}
+        clf = LinearSVC(
+            C=C,
+            loss="hinge",
+            dual=True,
+            intercept_scaling=5.0,
+            class_weight=weights,
+            tol=min(tol, 1e-4),
+            max_iter=lin_max_iter,
+            random_state=random_state,
+        )
+        clf.fit(features, y)
+        w = clf.coef_[0]
+    bias = float(clf.intercept_[0])
+    del features
+
+    # Project linear weights back onto the m landmark sequences: c = M @ w
+    c = M @ w
+    keep = np.abs(c) > 1e-12
+    if not keep.any():
+        keep[0] = True
+    return landmark_idx[keep], c[keep], bias
 
 
 def _available_memory(xp) -> int:

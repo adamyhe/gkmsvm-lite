@@ -151,6 +151,38 @@ class TestLsgkmRoundTrip:
                     assert rho_val == pytest.approx(-model.bias)
                     break
 
+    def test_svr_header_and_npz_roundtrip(self, tmp_path):
+        """SVR models keep svm_type='epsilon_svr' across .npz and LS-GKM text."""
+        base = _make_model()
+        svr = GkmSVM(
+            base.support_sequences,
+            base.coefficients,
+            base.bias,
+            base.kernel_type,
+            base.kernel_params,
+            svm_type="epsilon_svr",
+        )
+        assert "epsilon_svr" in repr(svr)
+        x = _test_seqs()
+        scores = svr(x)
+
+        npz_path = tmp_path / "svr.npz"
+        svr.save(str(npz_path))
+        loaded_npz = load_model(str(npz_path))
+        assert loaded_npz.svm_type == "epsilon_svr"
+        np.testing.assert_allclose(loaded_npz(x), scores, atol=1e-6)
+
+        txt_path = tmp_path / "svr.model.txt"
+        svr.save(str(txt_path), fmt="lsgkm")
+        header = txt_path.read_text().split("\nSV\n")[0].splitlines()
+        assert "svm_type epsilon_svr" in header
+        assert not any(h.startswith("label ") for h in header)
+        assert not any(h.startswith("nr_sv ") for h in header)
+
+        loaded_txt = load_lsgkm_model(str(txt_path))
+        assert loaded_txt.svm_type == "epsilon_svr"
+        np.testing.assert_allclose(loaded_txt(x), scores, atol=1e-5)
+
 
 class TestSaveMethod:
     def test_format_override(self, tmp_path):

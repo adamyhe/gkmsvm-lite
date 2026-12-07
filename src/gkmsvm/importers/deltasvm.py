@@ -24,7 +24,7 @@ def load_deltasvm_model(
     *,
     include_rc: bool | None = None,
     bias: float = 0.0,
-    dtype: np.dtype | type = np.float32,
+    dtype: np.dtype | type = np.float64,
     device: str = "cpu",
 ) -> DeltaSVM:
     """Load deltaSVM k-mer weights from a tab-separated file.
@@ -82,8 +82,11 @@ def load_deltasvm_model(
 
             kmer = kmer.upper()
             if not all(b in "ACGT" for b in kmer):
-                if line_num == 1 and not any(b in "ACGT" for b in kmer):
-                    continue
+                if line_num == 1:
+                    try:
+                        float(weight_str)
+                    except ValueError:
+                        continue
                 raise ValueError(f"Line {line_num}: invalid bases in k-mer '{kmer}'")
 
             if k is None:

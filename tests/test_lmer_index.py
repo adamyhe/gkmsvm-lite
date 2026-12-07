@@ -209,3 +209,47 @@ def test_applies_dense_neighborhoods():
     assert not lmer_index.applies(k)
     assert not lmer_index.applies(k, n_windows=3 * 4**11)
     assert lmer_index.applies(k, n_windows=4 * 4**11)
+
+
+@pytest.mark.parametrize(
+    "kernel_type,params",
+    [
+        ("gkm_cnt", {"L": 7, "k": 4, "d": 2}),
+        ("gkm_esttrunc", {"L": 7, "k": 4, "d": 2}),
+        ("gkmrbf", {"L": 7, "k": 4, "d": 2, "gamma": 2.0}),
+        ("wgkm", {"L": 7, "k": 4, "d": 2, "M": 5, "H": 4.0}),
+        ("wgkmrbf", {"L": 7, "k": 4, "d": 2, "M": 5, "H": 4.0, "gamma": 1.5}),
+        ("gkm_cnt_rbf", {"L": 7, "k": 4, "d": 2, "gamma": 1.5}),
+    ],
+)
+@pytest.mark.parametrize("include_rc", [True, False])
+def test_variant_delta_matches_full_score(kernel_type, params, include_rc):
+    """Diff-window score_variants(method='kernel') matches score(alt) - score(ref)
+    for SNPs, identical pairs, and indels."""
+    rng = np.random.default_rng(11)
+    sv = _onehot(30, 35, rng)
+    model = GkmSVM(
+        sv,
+        rng.normal(size=30),
+        0.2,
+        kernel_type,
+        {**params, "include_rc": include_rc},
+    )
+    model.use_lmer_table = False
+    ref = _onehot(10, 40, rng)
+    alt = ref.copy()
+    # Mix of SNPs, multi-base diffs, and one identical pair (row 0)
+    for b in range(1, 10):
+        pos = 5 + 3 * b
+        alt[b, :, pos] = np.roll(alt[b, :, pos], 1)
+    expected = np.asarray(model(alt)) - np.asarray(model(ref))
+    got = np.asarray(model.score_variants(ref, alt, method="kernel"))
+    np.testing.assert_allclose(got, expected, rtol=1e-11, atol=1e-12)
+    assert got[0, 0] == 0.0
+
+    # Indels (different lengths)
+    ref_list = [ref[i, :, : 30 + i] for i in range(5)]
+    alt_list = [alt[i, :, : 28 + 2 * i] for i in range(5)]
+    expected_indel = np.asarray(model(alt_list)) - np.asarray(model(ref_list))
+    got_indel = np.asarray(model.score_variants(ref_list, alt_list, method="kernel"))
+    np.testing.assert_allclose(got_indel, expected_indel, rtol=1e-11, atol=1e-12)

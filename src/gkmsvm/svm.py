@@ -172,6 +172,7 @@ class GkmSVM(DeviceModel):
         kernel_type: str | int,
         kernel_params: dict,
         *,
+        svm_type: str = "c_svc",
         sv_lengths=None,
         sv_chunk_size: int | None = None,
         device: str = "cpu",
@@ -203,6 +204,7 @@ class GkmSVM(DeviceModel):
         # Coefficients are float64 (float32 on MLX)
         self.coefficients = coefficients.astype(float_dtype(coefficients))
         self.bias = bias
+        self.svm_type = svm_type
         self.kernel_type = resolve_kernel_type(kernel_type)
         self._kernel_params = kernel_params
         self.kernel = KERNEL_BUILDERS[self.kernel_type](kernel_params)
@@ -237,6 +239,19 @@ class GkmSVM(DeviceModel):
     @property
     def kernel_params(self) -> dict:
         return dict(self._kernel_params)
+
+    def __repr__(self) -> str:
+        p = self._kernel_params
+        parts = [f"kernel={self.kernel_type!r}", f"l={p['L']}", f"k={p['k']}"]
+        if "d" in p:
+            parts.append(f"d={p['d']}")
+        if "gamma" in p:
+            parts.append(f"gamma={p['gamma']}")
+        if self.svm_type != "c_svc":
+            parts.append(f"svm_type={self.svm_type!r}")
+        parts.append(f"n_sv={self.num_support_vectors}")
+        parts.append(f"device={self._device_name()!r}")
+        return f"GkmSVM({', '.join(parts)})"
 
     def clear_caches(self) -> None:
         """Drop the packed SVs, self-kernels, l-mer index, l-mer table and
@@ -312,7 +327,7 @@ class GkmSVM(DeviceModel):
         if diag_x is None:
             return np.ones(B), np.ones(self.num_support_vectors)
         return (
-            1 / np.sqrt(np.clip(np.asarray(diag_x, dtype=np.float64), 1e-20, None)),
+            1 / np.sqrt(np.clip(to_cpu(diag_x).astype(np.float64), 1e-20, None)),
             1
             / np.sqrt(np.clip(to_cpu(self._sv_diag()).astype(np.float64), 1e-20, None)),
         )
@@ -351,12 +366,14 @@ class GkmSVM(DeviceModel):
     @staticmethod
     def _fused_reduce(index, x) -> bool:
         """Whether scoring x reduces through the index without a [B, S] block
-        (on CPU, and on MLX in Metal)."""
+        (on CPU, CUDA, and MLX in Metal)."""
         if index is None:
             return False
         if is_mlx(x):
             return index.reduce_on_device("mlx")
-        return get_array_module(x) is np
+        if get_array_module(x) is np:
+            return True
+        return index.reduce_on_device("cuda")
 
     def _sv_raw(self, bx):
         """Base-kernel K_raw [B, S] of packed query rows bx against the SVs."""
@@ -451,20 +468,13 @@ class GkmSVM(DeviceModel):
         return _nan_rows(self._score_unbatched(self._match_device(x), lengths), short)
 
     # "auto" builds the l-mer table when a call's estimated cost without it
-    # exceeds the build's (_plan_lmer_table). Building costs ~2e-7 s per l-mer
-    # on CPU (16 threads: 0.16 s at l=10, 0.74 s at l=11, 3.8 s at l=12, about
-    # the same for 50 or 20k SVs; CUDA and MLX models build it on CPU too).
-    # Without it, each (query window, neighbor) pair costs ~a + b e seconds
-    # through the l-mer index, e the indexed SV windows (fwd + RC) per l-mer:
-    # fit to 1,000 x 300 bp -t 2 queries, l=10/11 d=3, 50-32k SVs, on 16 CPU
-    # threads and an RTX 3080 (CPU 0.135 ns at e < 0.03 to 2.7 ns at e = 18;
-    # CUDA 0.05 to 0.76 ns). b is the per-entry cost at large e, so the
-    # estimate is low at e ~ 1 (CPU 0.62 ns measured at e = 1.1, 0.30
-    # estimated) and the table comes a little later than it could. MLX uses
-    # the CPU's values. With the table a window is one lookup (~27 ns per
-    # 300 bp row on CPU), so a call that builds it costs at most about twice
-    # what the cheaper choice would have.
-    _LMER_TABLE_BUILD_S = 2e-7
+    # exceeds the build's (_plan_lmer_table). Building via two in-place radix-4
+    # WHTs costs ~1.5e-8 s per l-mer on CPU (~0.015 s at l=10, ~0.06 s at l=11,
+    # ~0.25 s at l=12, independent of d and SV count; CUDA and MLX build it on
+    # CPU too). Without it, each (query window, neighbor) pair costs ~a + b e
+    # seconds through the l-mer index, e the indexed SV windows (fwd + RC) per
+    # l-mer.
+    _LMER_TABLE_BUILD_S = 1.5e-8
     _LMER_QUERY_S = {"cpu": (0.135e-9, 0.15e-9), "cuda": (0.05e-9, 0.035e-9)}
 
     # Without the l-mer table or index, each kernel call pays a fixed per-SV
@@ -485,14 +495,16 @@ class GkmSVM(DeviceModel):
     def _build_lmer_table(self) -> np.ndarray | None:
         """Exact table w(u) = sum_sv c_sv K_raw(u, sv) over packed l-mers (cached).
 
-        None when the kernel has no table (RBF, no mismatch cutoff,
-        l > lmer_table.MAX_TABLE_L).
+        None when the kernel has no table (RBF, or l > lmer_table.MAX_TABLE_L).
         """
         if self._lmer_table is None:
             from gkmsvm.lmer_table import build_lmer_table
 
             kernel = self.kernel
-            if not isinstance(kernel, PackedGkmKernel) or kernel._join_plan() is None:
+            if (
+                not isinstance(kernel, PackedGkmKernel)
+                or getattr(kernel, "_mismatch_table", None) is None
+            ):
                 self._lmer_table = False
                 return None
             sv = to_cpu(self.support_sequences)
@@ -588,7 +600,7 @@ class GkmSVM(DeviceModel):
         if table is not None:
             return self._score_lmer_table(x, table, lengths)
         rows = max(1, self._MAX_SCORE_BYTES // (8 * self.num_support_vectors))
-        if is_mlx(x) and self._fused_reduce(self._sv_index(), x):
+        if self._fused_reduce(self._sv_index(), x):
             rows = x.shape[0]  # nothing [rows, S] to bound
         parts = [
             self._sv_scores(x[s : s + rows], _rows(lengths, s, rows))
@@ -633,13 +645,80 @@ class GkmSVM(DeviceModel):
             ref, alt, ref_lengths, alt_lengths = _allele_arrays(
                 ref, alt, ref_lengths, alt_lengths
             )
+            n, L = ref.shape[0], ref.shape[-1]
+            base = self.kernel.base
+            short = None
+            if ref_lengths is not None or alt_lengths is not None:
+                both_lengths = _joint_lengths(L, (n, ref_lengths), (n, alt_lengths))
+                short = _short_rows(both_lengths, base.l, "variant scores")
+                if short is not None:
+                    short = short.reshape(2, -1).any(axis=0)
+                    if short.all():
+                        return _nan_rows(np.zeros((n, 1)), short)
+            W = max(L - base.l + 1, 0)
+            per_variant = (
+                W + min(base.l, W)
+                if self.use_lmer_index and self._index_applies()
+                else 2 * W
+            )
+            self._plan_lmer_table(n * per_variant, self._device_name())
+            # When the l-mer table does not apply (RBF, or small calls) and the
+            # l-mer index does, query shared windows once and differing windows
+            # per allele (~2x fewer index queries on SNPs).
+            dev = self._device_name()
+            index = self._sv_index()
+            if (
+                self._lmer_table_for(np) is None
+                and index is not None
+                and index.variant_delta_on_device(dev)
+            ):
+                gamma = (
+                    self.kernel.gamma if isinstance(self.kernel, RbfKernel) else np.nan
+                )
+                bs = n if batch_size is None else batch_size
+                starts = _progress(range(0, n, bs), verbose, "Scoring variants")
+                parts = []
+                for s in starts:
+                    r = self._match_device(ref[s : s + bs])
+                    a = self._match_device(alt[s : s + bs])
+                    xp = get_array_module(r)
+                    m = r.shape[0]
+                    both = xp.concatenate([r, a])
+                    bx, bx_rc = base.pack_both(
+                        both,
+                        _joint_lengths(
+                            L,
+                            (m, _rows(ref_lengths, s, bs)),
+                            (m, _rows(alt_lengths, s, bs)),
+                        ),
+                    )
+                    diag = (
+                        base.raw_diag_packed(bx, bx_rc) if base.normalize else None
+                    )
+                    inv_dr, inv_ds = self._inv_norms(
+                        None if diag is None else to_cpu(diag[:m]), m
+                    )
+                    inv_da, _ = self._inv_norms(
+                        None if diag is None else to_cpu(diag[m:]), m
+                    )
+                    out = index.variant_delta(
+                        bx, inv_dr, inv_da, inv_ds, self.coefficients, gamma
+                    )[:, None]
+                    parts.append(to_cpu(out) if batch_size is not None and n > bs else out)
+                if len(parts) == 1:
+                    res = parts[0]
+                elif batch_size is not None and n > bs:
+                    res = np.concatenate(parts, axis=0)
+                else:
+                    res = get_array_module(parts[0]).concatenate(parts, axis=0)
+                return _nan_rows(res, short)
+
             # Both alleles in the same calls share the per-call SV cost
-            n = ref.shape[0]
             alt, ref = self._match_device(alt), self._match_device(ref)
             scores = self(
                 get_array_module(ref).concatenate([alt, ref]),
                 lengths=_joint_lengths(
-                    ref.shape[-1], (n, alt_lengths), (n, ref_lengths)
+                    L, (n, alt_lengths), (n, ref_lengths)
                 ),
                 batch_size=batch_size,
                 verbose=verbose,

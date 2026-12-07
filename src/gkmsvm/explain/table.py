@@ -8,6 +8,7 @@ from numba import njit, prange
 
 from gkmsvm.backend import get_array_module
 from gkmsvm.explain.common import _batches, _explain_V, _inv_dx
+from gkmsvm.lmer_table import _wht4
 
 # ---------------------------------------------------------------------------
 # Explain table: every window's attribution, precomputed for non-RBF kernels
@@ -30,30 +31,13 @@ from gkmsvm.explain.common import _batches, _explain_V, _inv_dx
 _EXPLAIN_TABLE_MAX_L = 12
 # Largest table "auto" builds: [4^11, 4, 11] float64 is 1.5 GB
 _EXPLAIN_TABLE_BYTES = 2 * 2**30
-# "auto" builds a table once a call explains as many sequences as it takes to
-# pay for it: building costs ~2e-8 s per entry of 4^l x l (0.7-1.4 s at l=11
-# on an M4), against ~1.5 ms per 300 bp sequence for the CPU l-mer path and
-# ~0.5 ms for CUDA's (-t 2; -t 0 and perturbation mode are slower)
+# "auto" builds a table once a call's estimated non-table cost exceeds building
+# it: building costs ~2e-8 s per entry of 4^l x l (~0.9 s at l=11), against
+# (windows * neighbors) * _EXPLAIN_VISIT_S[device] through the l-mer path
+# (scales automatically with sequence length, perturbation's d+1 cutoff, and
+# -t 0's larger neighborhood).
 _EXPLAIN_TABLE_BUILD_S = 2e-8
-_EXPLAIN_SEQ_S = {"cpu": 1.5e-3, "cuda": 0.5e-3}
-
-
-@njit(parallel=True, cache=True)
-def _wht4(a, l):
-    """In-place unnormalized Walsh-Hadamard transform of a [4^l], one radix-4
-    pass per 2-bit digit."""
-    n = a.shape[0]
-    h = 1
-    for _ in range(l):
-        for j in prange(n // 4):
-            i = (j // h) * 4 * h + j % h
-            a0, a1, a2, a3 = a[i], a[i + h], a[i + 2 * h], a[i + 3 * h]
-            s01, d01, s23, d23 = a0 + a1, a0 - a1, a2 + a3, a2 - a3
-            a[i] = s01 + s23
-            a[i + h] = d01 + d23
-            a[i + 2 * h] = s01 - s23
-            a[i + 3 * h] = d01 - d23
-        h *= 4
+_EXPLAIN_VISIT_S = {"cpu": 1.6e-9, "cuda": 0.25e-9, "mlx": 0.5e-9}
 
 
 @njit(parallel=True, cache=True)
@@ -147,9 +131,13 @@ def _explain_table_cpu(packed_x, inv_dx, A, l, seqlen, perturbation, wx):
     return out
 
 
-def _explain_table(model, n_rows, device, table_a, table_b, perturbation, gamma):
+def _explain_table(
+    model, n_windows, dmax, device, table_a, table_b, perturbation, gamma
+):
     """The cached explain table for this mode, built if model.use_explain_table
     calls for it, or None."""
+    from gkmsvm.kernels.lmer_index import neighbor_count
+
     use = model.use_explain_table
     base = model.kernel.base
     l = base.l
@@ -158,9 +146,10 @@ def _explain_table(model, n_rows, device, table_a, table_b, perturbation, gamma)
     tables = model._explain_tables
     if perturbation not in tables:
         build_s = _EXPLAIN_TABLE_BUILD_S * 4**l * l
+        visits = n_windows * neighbor_count(l, max(dmax, 0))
+        visit_s = _EXPLAIN_VISIT_S.get(device, _EXPLAIN_VISIT_S["cpu"])
         if use == "auto" and (
-            4**l * 4 * l * 8 > _EXPLAIN_TABLE_BYTES
-            or n_rows * _EXPLAIN_SEQ_S[device] < build_s
+            4**l * 4 * l * 8 > _EXPLAIN_TABLE_BYTES or visits * visit_s < build_s
         ):
             return None
         tables[perturbation] = _build_explain_table(

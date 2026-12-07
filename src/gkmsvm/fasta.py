@@ -9,6 +9,7 @@ https://doi.org/10.1101/2025.08.08.669296).
 
 from __future__ import annotations
 
+import gzip
 from pathlib import Path
 
 import numpy as np
@@ -16,14 +17,30 @@ import numpy as np
 from gkmsvm.codec import one_hot_decode, one_hot_encode
 
 
+def _open_text_read(path: Path):
+    """Open a plain text or gzip-compressed file for reading (auto-detected)."""
+    with open(path, "rb") as raw:
+        magic = raw.read(2)
+    if magic == b"\x1f\x8b":
+        return gzip.open(path, "rt")
+    return open(path, "r")
+
+
+def _open_text_write(path: Path):
+    """Open a plain text or .gz file for writing."""
+    if str(path).lower().endswith(".gz"):
+        return gzip.open(path, "wt")
+    return open(path, "w")
+
+
 def read_fasta(path: str | Path) -> list[tuple[str, str]]:
-    """Read a FASTA file and return (name, sequence) pairs."""
+    """Read a FASTA file (plain text or gzip) and return (name, sequence) pairs."""
     path = Path(path)
     records: list[tuple[str, str]] = []
     current_header: str | None = None
     current_seq: list[str] = []
 
-    with open(path) as f:
+    with _open_text_read(path) as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -58,7 +75,7 @@ def write_fasta(
         _write_onehot_fasta(records, path, headers)
         return
 
-    with open(path, "w") as f:
+    with _open_text_write(path) as f:
         for header, sequence in records:
             f.write(f">{header}\n")
             f.writelines(
@@ -76,19 +93,20 @@ def _write_onehot_fasta(arr: np.ndarray, path: Path, headers: list[str] | None) 
     if headers is None:
         headers = [f"seq_{i}" for i in range(B)]
 
-    with open(path, "w") as f:
+    with _open_text_write(path) as f:
         for i in range(B):
             f.write(f">{headers[i]}\n")
             f.write(one_hot_decode(arr[i]) + "\n")
 
 
 def read_loci(path) -> dict:
-    """BED or narrowPeak file as columns {chrom, start, end, name, summit}
-    (NumPy arrays): name is column 4, else chrom:start-end; summit is start +
-    column 10 for narrowPeak, when it is not -1, else the midpoint. Lines
-    starting with #, track or browser are skipped."""
+    """BED or narrowPeak file (plain text or gzip) as columns
+    {chrom, start, end, name, summit} (NumPy arrays): name is column 4, else
+    chrom:start-end; summit is start + column 10 for narrowPeak, when it is
+    not -1, else the midpoint. Lines starting with #, track or browser are
+    skipped."""
     rows = []
-    with open(path) as f:
+    with _open_text_read(Path(path)) as f:
         for line in f:
             if not line.strip() or line.startswith(("#", "track", "browser")):
                 continue
@@ -203,3 +221,214 @@ def loci_sequences(loci, sequences, *, in_window, chroms=None, summit=True):
         seqs.append(str(sequences[chrom][start:end]))
         mask[i] = True
     return seqs, mask
+
+
+def read_variants(path: str | Path) -> dict:
+    """Read a VCF (.vcf / .vcf.gz) or TSV (.tsv / .tsv.gz) of variants.
+
+    VCF columns: ``CHROM POS ID REF ALT ...`` (1-based POS; multi-allelic
+    comma-separated ALTs are expanded into one row per ALT allele).
+    TSV columns: ``chrom pos ref alt [name]`` (1-based pos; optional header).
+
+    Returns a dict of NumPy arrays: ``{chrom, pos, ref, alt, name}``.
+    """
+    path = Path(path)
+    is_vcf = any(
+        str(path).lower().endswith(ext) for ext in (".vcf", ".vcf.gz")
+    )
+    rows: list[tuple[str, int, str, str, str]] = []
+    with _open_text_read(path) as f:
+        for line_num, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("##"):
+                is_vcf = True
+                continue
+            if line.startswith("#"):
+                if line.upper().startswith("#CHROM"):
+                    is_vcf = True
+                continue
+            parts = line.split("\t")
+            if len(parts) < 4:
+                parts = line.split()
+            if is_vcf:
+                if len(parts) < 5:
+                    raise ValueError(f"Line {line_num}: expected >= 5 VCF columns")
+                chrom, pos_s, vid, ref_a, alt_s = parts[:5]
+                pos = int(pos_s)
+                alts = [a.strip() for a in alt_s.split(",") if a.strip() and a != "."]
+                for a_idx, alt_a in enumerate(alts):
+                    if vid and vid != ".":
+                        name = vid if len(alts) == 1 else f"{vid}_{a_idx + 1}"
+                    else:
+                        name = f"{chrom}:{pos}:{ref_a}:{alt_a}"
+                    rows.append((chrom, pos, ref_a.upper(), alt_a.upper(), name))
+            else:
+                if len(parts) < 4:
+                    raise ValueError(
+                        f"Line {line_num}: expected at least 4 TSV columns "
+                        "(chrom, pos, ref, alt)"
+                    )
+                if line_num == 1:
+                    try:
+                        int(parts[1])
+                    except ValueError:
+                        continue  # header line
+                chrom, pos, ref_a, alt_s = (
+                    parts[0],
+                    int(parts[1]),
+                    parts[2].upper(),
+                    parts[3].upper(),
+                )
+                vid = parts[4] if len(parts) > 4 and parts[4] not in ("", ".") else ""
+                alts = [a.strip() for a in alt_s.split(",") if a.strip() and a != "."]
+                for a_idx, alt_a in enumerate(alts):
+                    if vid:
+                        name = vid if len(alts) == 1 else f"{vid}_{a_idx + 1}"
+                    else:
+                        name = f"{chrom}:{pos}:{ref_a}:{alt_a}"
+                    rows.append((chrom, pos, ref_a, alt_a, name))
+
+    cols = list(zip(*rows)) if rows else [()] * 5
+    return {
+        "chrom": np.array(cols[0], dtype=str),
+        "pos": np.array(cols[1], dtype=np.int64),
+        "ref": np.array(cols[2], dtype=str),
+        "alt": np.array(cols[3], dtype=str),
+        "name": np.array(cols[4], dtype=str),
+    }
+
+
+def variant_sequences(
+    variants,
+    genome,
+    *,
+    in_window: int = 300,
+    chroms: list[str] | None = None,
+    check_ref: bool = True,
+) -> tuple[list[str], list[str], list[str], np.ndarray]:
+    """Extract centered REF and ALT DNA strings for genomic variants.
+
+    For each 1-based variant ``(chrom, pos, ref, alt)``, extracts an
+    ``in_window`` bp reference sequence centered on the reference allele and
+    replaces ``ref`` with ``alt`` to form the alternate sequence (preserving
+    identical flanks; indels therefore produce ``len(alt_seq) = in_window +
+    len(alt) - len(ref)``).
+
+    Variants on missing chromosomes, outside ``chroms``, or whose window runs
+    off a chromosome end are dropped (marked False in ``mask``).
+
+    Returns:
+        ``(ref_seqs, alt_seqs, names, mask)``.
+    """
+    import warnings
+
+    try:
+        import pyfaidx
+    except ImportError as e:
+        raise ImportError(
+            "extract_variants requires pyfaidx. Install with: uv pip install pyfaidx"
+        ) from e
+
+    if isinstance(genome, (str, Path)):
+        genome = pyfaidx.Fasta(str(genome))
+    if isinstance(variants, (str, Path)):
+        variants = read_variants(variants)
+
+    n = len(variants["chrom"])
+    names_in = (
+        variants["name"]
+        if "name" in variants
+        else [
+            f"{c}:{p}:{r}:{a}"
+            for c, p, r, a in zip(
+                variants["chrom"], variants["pos"], variants["ref"], variants["alt"]
+            )
+        ]
+    )
+    mask = np.zeros(n, dtype=bool)
+    ref_seqs: list[str] = []
+    alt_seqs: list[str] = []
+    names: list[str] = []
+    mismatches = 0
+
+    for i in range(n):
+        chrom = str(variants["chrom"][i])
+        if chroms is not None and chrom not in chroms:
+            continue
+        if chrom not in genome:
+            continue
+        pos = int(variants["pos"][i])
+        ref_a = str(variants["ref"][i]).upper()
+        alt_a = str(variants["alt"][i]).upper()
+        v_start = pos - 1
+        v_end = v_start + len(ref_a)
+        center = (v_start + v_end) // 2
+        w_start = center - in_window // 2
+        w_end = w_start + in_window
+        if w_start < 0 or w_end > len(genome[chrom]) or v_start < w_start or v_end > w_end:
+            continue
+        seq = str(genome[chrom][w_start:w_end]).upper()
+        rel_s = v_start - w_start
+        rel_e = v_end - w_start
+        if check_ref and seq[rel_s:rel_e] != ref_a:
+            mismatches += 1
+        alt_seq = seq[:rel_s] + alt_a + seq[rel_e:]
+        ref_seqs.append(seq)
+        alt_seqs.append(alt_seq)
+        names.append(str(names_in[i]))
+        mask[i] = True
+
+    if mismatches:
+        warnings.warn(
+            f"{mismatches} of {int(mask.sum())} variants did not match the "
+            "reference genome allele",
+            stacklevel=2,
+        )
+    return ref_seqs, alt_seqs, names, mask
+
+
+def extract_variants(
+    variants,
+    genome,
+    *,
+    in_window: int = 300,
+    chroms: list[str] | None = None,
+    check_ref: bool = True,
+    return_mask: bool = False,
+):
+    """Extract centered REF and ALT sequences for VCF/TSV variants.
+
+    When all variants are SNPs/MNPs (same length), returns ``[N, 4, in_window]``
+    int8 one-hot arrays; when indels are present, returns lists of DNA strings
+    (directly accepted by ``model.score_variants(ref, alt)``).
+    """
+    ref_seqs, alt_seqs, _, mask = variant_sequences(
+        variants, genome, in_window=in_window, chroms=chroms, check_ref=check_ref
+    )
+    has_indel = any(len(a) != len(r) for r, a in zip(ref_seqs, alt_seqs))
+    if has_indel:
+        out = (ref_seqs, alt_seqs)
+    elif ref_seqs:
+        ref_arr = np.ascontiguousarray(
+            np.stack(
+                [
+                    one_hot_encode(s, dtype=np.int8, allow_n=True, allow_other=True)
+                    for s in ref_seqs
+                ]
+            )
+        )
+        alt_arr = np.ascontiguousarray(
+            np.stack(
+                [
+                    one_hot_encode(s, dtype=np.int8, allow_n=True, allow_other=True)
+                    for s in alt_seqs
+                ]
+            )
+        )
+        out = (ref_arr, alt_arr)
+    else:
+        empty = np.zeros((0, 4, in_window), dtype=np.int8)
+        out = (empty, empty.copy())
+    return (*out, mask) if return_mask else out

@@ -634,10 +634,12 @@ def test_explain_table_matches_lmer_path(kernel_type, params, mode):
     assert model._explain_tables
 
 
-def test_explain_table_auto_and_caching():
+def test_explain_table_auto_and_caching(monkeypatch):
     """ "auto" builds a table only for batches large enough to pay for it, then
-    reuses it; RBF models never get one; clear_caches drops it."""
+    reuses it; perturbation (larger d+1 neighborhood) crosses over earlier than
+    hypothetical; RBF models never get one; clear_caches drops it."""
     from gkmsvm.explain import gkmexplain
+    from gkmsvm.explain import table as explain_table
     from gkmsvm.svm import GkmSVM
 
     rng = np.random.default_rng(10)
@@ -648,6 +650,10 @@ def test_explain_table_auto_and_caching():
     x = np.eye(4)[rng.integers(0, 4, (40, 30))].transpose(0, 2, 1)
     gkmexplain(model, x[:2], mode="hypothetical")
     assert model._explain_tables == {}
+    # Scale build cost so 40 x 30 bp pays for the table while 2 x 30 bp does not
+    monkeypatch.setattr(explain_table, "_EXPLAIN_TABLE_BUILD_S", 5e-10)
+    gkmexplain(model, x[:2], mode="hypothetical")
+    assert model._explain_tables == {}
     full = gkmexplain(model, x, mode="hypothetical")
     assert list(model._explain_tables) == [False]
     np.testing.assert_allclose(
@@ -655,6 +661,15 @@ def test_explain_table_auto_and_caching():
     )
     model.clear_caches()
     assert model._explain_tables == {}
+
+    # Perturbation has d+1 mismatches (~7x more visits at l=8, d=2), so it
+    # triggers the table at a batch size where hypothetical does not
+    monkeypatch.setattr(explain_table, "_EXPLAIN_TABLE_BUILD_S", 2e-9)
+    gkmexplain(model, x, mode="hypothetical")
+    assert model._explain_tables == {}
+    gkmexplain(model, x, mode="perturbation")
+    assert list(model._explain_tables) == [True]
+    model.clear_caches()
 
     rbf = GkmSVM(
         sv, rng.normal(size=20), 0.2, "gkmrbf", {"L": 8, "k": 5, "d": 2, "gamma": 1.5}
