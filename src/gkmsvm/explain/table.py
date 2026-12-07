@@ -32,11 +32,12 @@ _EXPLAIN_TABLE_MAX_L = 12
 # Largest table "auto" builds: [4^11, 4, 11] float64 is 1.5 GB
 _EXPLAIN_TABLE_BYTES = 2 * 2**30
 # "auto" builds a table once a call's estimated non-table cost exceeds building
-# it: building costs ~2e-8 s per entry of 4^l x l (~0.9 s at l=11), against
+# it: building costs ~1e-8 s per entry of 4^l x l (M5, 10 threads: 7.7e-9 at
+# l=10, 81 ms; 8.6e-9 at l=11, 0.40 s), against
 # (windows * neighbors) * _EXPLAIN_VISIT_S[device] through the l-mer path
 # (scales automatically with sequence length, perturbation's d+1 cutoff, and
 # -t 0's larger neighborhood).
-_EXPLAIN_TABLE_BUILD_S = 2e-8
+_EXPLAIN_TABLE_BUILD_S = 1e-8
 _EXPLAIN_VISIT_S = {"cpu": 1.6e-9, "cuda": 0.25e-9, "mlx": 0.5e-9}
 
 

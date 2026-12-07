@@ -66,7 +66,7 @@ gkmsvm train -p positive.fa -n negative.fa -o model.npz -t estimated -l 11 -k 7 
 | `-w` | Positives' C is w·C, for unbalanced sets (as LS-GKM `-w`; default: 1.0) |
 | `--solver` | `auto`, `libsvm`, `smo`, or `nystrom` (default: auto: libsvm if the Gram fits in RAM, else smo) |
 | `--cache-size` | SMO kernel-column cache size (default: sized from available RAM) |
-| `--n-components` | Number of Nyström landmarks (for `--solver nystrom`) |
+| `--n-components` | Number of Nyström landmarks (for `--solver nystrom`; default min(N, max(2000, 20√N))) |
 | `--tol` | Stopping tolerance (default: 1e-3) |
 | `--max-iter` | Maximum solver iterations (default: 10000000) |
 | `--max-gram-gb` | Cap on precomputed Gram size (GB) for `--solver auto` |

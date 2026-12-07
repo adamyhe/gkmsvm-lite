@@ -83,8 +83,9 @@ def train_gkmsvm(
             ``device``, solved by sklearn's LIBSVM), ``"smo"`` (column-cached
             SMO, O(cache_size x N) memory), or ``"nystrom"`` (Nyström
             low-rank approximation: fewer kernel evaluations, approximate).
-        n_components: Number of landmark points for Nyström approximation.
-            Defaults to ``min(N, max(1000, int(sqrt(N) * 10)))``.
+        n_components: Number of landmark points for Nyström approximation
+            (the model's support vectors are these landmarks). Defaults to
+            ``min(N, max(2000, int(sqrt(N) * 20)))``.
         cache_size: Number of kernel columns to cache (SMO only); None sizes
             it from available RAM.
         tol: KKT violation tolerance (SMO only).
@@ -192,7 +193,8 @@ def train_gkmsvr(
         solver: As train_gkmsvm: ``"auto"``, ``"libsvm"`` (precomputed Gram +
             sklearn's SVR), ``"smo"`` (column-cached SMO over the 2N dual
             variables, O(cache_size x N) memory), or ``"nystrom"``.
-        n_components: Number of landmark points for Nyström approximation.
+        n_components: Number of landmark points for Nyström approximation
+            (as in :func:`train_gkmsvm`).
         cache_size: Number of kernel columns to cache (SMO only); None sizes
             it from available RAM.
         tol: KKT violation tolerance (SMO only).
@@ -912,7 +914,11 @@ def _fit_nystrom(
 
     N = X.shape[0]
     if n_components is None:
-        n_components = min(N, max(1000, int(np.sqrt(N) * 10)))
+        # The model's SVs are the m landmarks, so it needs more of them than a
+        # Nyström Gram fed to an exact-kernel model would: held-out AUROC
+        # (GM12878, -t 2 l=10) matches the old dense-Gram path's default at
+        # 2,000 / 4,000 landmarks for N = 8k / 20-40k
+        n_components = min(N, max(2000, int(np.sqrt(N) * 20)))
     m = min(n_components, N)
     if verbose:
         print(f"Nyström approximation: {m} landmarks from {N} samples")

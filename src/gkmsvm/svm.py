@@ -473,9 +473,15 @@ class GkmSVM(DeviceModel):
     # (~25 ms at l=10, ~32-48 ms at l=11, ~92 ms at l=12 on a 9800X3D; ~1.5-2x
     # on slower CPUs; CUDA and MLX build it on CPU too). Without it, each
     # (query window, neighbor) pair costs ~a + b e seconds through the l-mer
-    # index, e the indexed SV windows (fwd + RC) per l-mer.
+    # index, e the indexed SV windows (fwd + RC) per l-mer. MLX: fit on an M5
+    # (1,000 x 300 bp, l=10/11, 50-72k SVs, table-path time subtracted), where
+    # 10 CPU threads measured a = 0.25e-9, b = 0.58e-9.
     _LMER_TABLE_BUILD_S = 1.0e-8
-    _LMER_QUERY_S = {"cpu": (0.135e-9, 0.15e-9), "cuda": (0.05e-9, 0.035e-9)}
+    _LMER_QUERY_S = {
+        "cpu": (0.135e-9, 0.15e-9),
+        "cuda": (0.05e-9, 0.035e-9),
+        "mlx": (0.14e-9, 0.17e-9),
+    }
 
     # Without the l-mer table or index, each kernel call pays a fixed per-SV
     # cost (the masked join indexes every SV window: ~6 s for 32k SVs on CPU),
@@ -507,8 +513,11 @@ class GkmSVM(DeviceModel):
             ):
                 self._lmer_table = False
                 return None
-            sv = to_cpu(self.support_sequences)
-            fwd, rc = kernel.pack_both(sv, self.sv_lengths)
+            # The cached packed SVs (the self-kernels below pack them anyway;
+            # packing again was most of the build: 215 of 292 ms at l=11)
+            fwd, rc = self._sv_packed()
+            fwd = to_cpu(fwd)
+            rc = None if rc is None else to_cpu(rc)
             coef = to_cpu(self.coefficients).astype(np.float64)
             if kernel.normalize:
                 diag = to_cpu(self._sv_diag()).astype(np.float64)

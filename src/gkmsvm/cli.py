@@ -233,7 +233,7 @@ def _add_train_args(parser: argparse.ArgumentParser) -> None:
         "--n-components",
         type=int,
         default=None,
-        help="Number of Nyström landmarks (for --solver nystrom).",
+        help="Number of Nyström landmarks (for --solver nystrom; default min(N, max(2000, 20*sqrt(N)))).",
     )
     parser.add_argument(
         "--tol",
