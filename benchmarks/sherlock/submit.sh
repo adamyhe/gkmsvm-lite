@@ -14,20 +14,22 @@
 #
 #   bash benchmarks/sherlock/submit.sh                    # fig1b fig1c s2 s3 s4-explain
 #   bash benchmarks/sherlock/submit.sh --quick            # small settings, results/quick/
-#   bash benchmarks/sherlock/submit.sh --gpu a100 s2 other
+#   bash benchmarks/sherlock/submit.sh --gpu a100 --set a100 --gpu-only --no-setup fig1b fig1c s2 s3 s3b s4-explain
 #   bash benchmarks/sherlock/submit.sh --no-setup --dry-run fig1c
 #
 # Panels: fig1b fig1c s2 s3 s4-explain s3b (LS-GKM up to a day per fit; not by default),
 # other. Overrides (environment): PARTITION, CPU_PARTITION, CPU_CONSTRAINT,
-# GPU_PARTITION, GPU_CONSTRAINT, GPU_CPUS, THREADS, OTHER_TARGETS.
+# GPU_PARTITION, GPU_CONSTRAINT, GPU_CPUS, THREADS, OTHER_TARGETS, SET.
 set -euo pipefail
 BENCH_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export BENCH_REPO
 
-GPU=l40s SETUP=1 DRY=0 QUICK=
+GPU=l40s SETUP=1 DRY=0 QUICK= SET=${SET:-} GPU_ONLY=0
 while [[ $# -gt 0 ]]; do
     case $1 in
         --gpu) GPU=$2; shift 2 ;;
+        --set) SET=$2; shift 2 ;;
+        --gpu-only) GPU_ONLY=1; shift ;;
         --no-setup) SETUP=0; shift ;;
         --quick) QUICK=1; shift ;;
         --dry-run) DRY=1; shift ;;
@@ -38,7 +40,7 @@ while [[ $# -gt 0 ]]; do
 done
 PANELS=("$@")
 [[ ${#PANELS[@]} -eq 0 ]] && PANELS=(fig1b fig1c s2 s3 s4-explain)
-export QUICK
+export QUICK SET
 
 # ── Hardware ───────────────────────────────────────────────────────
 # Everything runs in the group's partition, akundaje: jobs up to 7 days (normal
@@ -99,7 +101,7 @@ fi
 LOG_DIR="$BENCH_REPO/benchmarks/results/logs"
 mkdir -p "$LOG_DIR"
 JOB="$BENCH_REPO/benchmarks/sherlock/job.sh"
-TAG="gkm${QUICK:+q}"
+TAG="gkm${QUICK:+q}${SET:+-$SET}"
 # Quick runs are small: short limits, and the default GPU job memory (128 GB+
 # can wait a day for a node with that much free)
 [[ -n $QUICK ]] && for k in "${!TIME[@]}"; do TIME[$k]=04:00:00; done && MEM=()
@@ -136,7 +138,30 @@ if [[ -n "$(cd "$BENCH_REPO" && git status --porcelain --untracked-files=no \
     echo "WARNING: uncommitted changes; results will be tagged <commit>-dirty"
 fi
 echo "CPU: $CPU_PARTITION [$CPU_CONSTRAINT], whole node; GPU ($GPU): $GPU_PARTITION" \
-    "[$GPU_CONSTRAINT], $GPU_CPUS CPUs; $THREADS threads; panels: ${PANELS[*]}"
+    "[$GPU_CONSTRAINT], $GPU_CPUS CPUs; $THREADS threads;${SET:+ SET=$SET;}" \
+    "$([[ $GPU_ONLY -eq 1 ]] && echo "GPU-only; ")panels: ${PANELS[*]}"
+
+# When rerunning only GPU parts into a secondary SET (e.g. --gpu a100 --set a100 --gpu-only),
+# copy the primary run's CPU parts, score arrays, and CPU-only tables with `cp -p`
+# so make sees them as current and merge jobs can combine them with the new GPU parts.
+if [[ $GPU_ONLY -eq 1 && -n $SET ]]; then
+    SRC_RES="$BENCH_REPO/benchmarks/results${QUICK:+/quick}"
+    DST_RES="$SRC_RES/$SET"
+    if [[ $DRY -eq 1 ]]; then
+        echo "[dry-run] copy CPU parts, score arrays, and CPU-only TSVs: $SRC_RES -> $DST_RES" >&2
+    else
+        mkdir -p "$DST_RES/parts"
+        for f in "$SRC_RES"/parts/*.cpu.tsv; do
+            [[ -e $f ]] && cp -p "$f" "$DST_RES/parts/"
+        done
+        for d in "$SRC_RES"/parts/*.arrays; do
+            [[ -d $d ]] && cp -rp "$d" "$DST_RES/parts/"
+        done
+        for f in timing_train_T1.tsv training_memory_cpu.tsv; do
+            [[ -e "$SRC_RES/$f" ]] && cp -p "$SRC_RES/$f" "$DST_RES/"
+        done
+    fi
+fi
 
 setup_dep=()
 if [[ $SETUP -eq 1 ]]; then
@@ -161,10 +186,12 @@ for p in "${PANELS[@]}"; do
     fi
     [[ -n ${CPU_UNITS[$p]:-} ]] || { echo "Unknown panel: $p"; exit 1; }
     parts=()
-    for u in ${CPU_UNITS[$p]}; do
-        # shellcheck disable=SC2046
-        parts+=("$(submit "$u" $(cpu_opts "$u") ${setup_dep[@]+"${setup_dep[@]}"} -- cpu "$u")")
-    done
+    if [[ $GPU_ONLY -eq 0 ]]; then
+        for u in ${CPU_UNITS[$p]}; do
+            # shellcheck disable=SC2046
+            parts+=("$(submit "$u" $(cpu_opts "$u") ${setup_dep[@]+"${setup_dep[@]}"} -- cpu "$u")")
+        done
+    fi
     for u in ${GPU_UNITS[$p]}; do
         # shellcheck disable=SC2046
         gpu_prev=$(submit "$u" $(gpu_opts "$u") $(gpu_dep) -- gpu "$u")

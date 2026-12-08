@@ -77,6 +77,7 @@ DEVICE=cpu
 MAKE_VARS=(SPLIT=1 DEVICE="$DEVICE" THREADS="${THREADS:-16}" LSGKM_ENV="$LSGKM_ENV")
 [[ -d $LSGKM_BIN ]] && MAKE_VARS+=(LSGKM_BIN="$LSGKM_BIN")
 [[ -d $MLSGKM_BIN ]] && MAKE_VARS+=(MLSGKM_BIN="$MLSGKM_BIN")
+[[ -n ${SET:-} ]] && MAKE_VARS+=(SET="$SET")
 [[ -n ${QUICK:-} ]] && MAKE_VARS+=(QUICK=1)
 # Panels that time nothing are independent: one failing doesn't stop the rest
 [[ $HW == other ]] && MAKE_VARS+=(-k)

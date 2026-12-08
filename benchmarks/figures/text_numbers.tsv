@@ -21,11 +21,11 @@ deltaSVM table build speedup, gkmsvm-lite CPU vs mLS-GKM, both 16 thread(s)	2.07
 deltaSVM table build speedup, gkmsvm-lite CPU vs mLS-GKM, both 1 thread(s)	1.6768236679879083
 deltaSVM table build speedup, gkmsvm-lite GPU vs fastest mLS-GKM (16 thread(s))	5.608624417273377
 dsQTL AUPRC base rate (fraction of dsQTLs)	0.02027623723904059
-dsQTL AUPRC deltaSVM-sum (paper_t2)	0.1931455411100908
-dsQTL AUPRC deltaSVM.pl-sum (paper_t2)	0.189968650454231
+dsQTL AUPRC deltaSVM-sum (paper_t2)	0.19314554111009083
+dsQTL AUPRC deltaSVM.pl-sum (paper_t2)	0.18996865045423109
 dsQTL AUPRC ISM-sum (paper_t2)	0.1974377678174587
-dsQTL AUPRC GkmExplain-sum (paper_t2)	0.1982138296570157
-dsQTL AUPRC deltaSVM-sum (paper_t3)	0.1820683993083621
-dsQTL AUPRC deltaSVM.pl-sum (paper_t3)	0.1902082544527974
-dsQTL AUPRC ISM-sum (paper_t3)	0.195501504498712
-dsQTL AUPRC GkmExplain-sum (paper_t3)	0.1964711857504636
+dsQTL AUPRC GkmExplain-sum (paper_t2)	0.19821382965701578
+dsQTL AUPRC deltaSVM-sum (paper_t3)	0.18206839930836213
+dsQTL AUPRC deltaSVM.pl-sum (paper_t3)	0.19020825445279746
+dsQTL AUPRC ISM-sum (paper_t3)	0.19550150449871206
+dsQTL AUPRC GkmExplain-sum (paper_t3)	0.19647118575046366
