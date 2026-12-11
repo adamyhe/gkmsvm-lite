@@ -1,11 +1,11 @@
 # gkmsvm-lite vs LS-GKM C timing comparison
-# commit: 094533b-dirty
-# date: 2026-10-26 21:16 UTC
-# host: sh04-06n16.int
+# commit: 376547d
+# date: 2026-12-09 08:24 UTC
+# host: sh04-05n16.int
 # command: timing_train.py --conda-env lsgkm --lsgkm-bin /home/groups/akundaje/ayhe/src/lsgkm/bin --mlsgkm-bin /home/groups/akundaje/ayhe/src/mLS-GKM/bin --device cpu --threads 16 --sizes 500,1000,2000,5000,10000,20000 --output results/parts/timing_train.cpu.tsv
 # cpu: AMD EPYC 9384X 32-Core Processor, 64 logical cores, 64 usable
-# versions: gkmsvm-lite 0.1.0, python 3.11.17, numpy 2.2.6, numba 0.67.0 (16 threads, workqueue layer), cupy 14.2.0
-# slurm: job 49660576, partition akundaje, node sh04-06n16, constraint CPU_SKU:9384X, exclusive 1
+# versions: gkmsvm-lite 0.3.0rc1, python 3.11.17, numpy 2.2.6, numba 0.67.0 (16 threads, workqueue layer), cupy 14.2.0
+# slurm: job 55200641, partition akundaje, node sh04-05n16, constraint CPU_SKU:9384X, exclusive 1
 # device: cuda
 # kernel: -t 2 -l 11 -k 7 -d 3
 # lsgkm: gkmtrain: ls-gkm 0.1.1 (bioconda) (/home/groups/akundaje/ayhe/envs/lsgkm/bin/gkmtrain); gkmpredict: ls-gkm 0.1.1 (bioconda) (/home/groups/akundaje/ayhe/envs/lsgkm/bin/gkmpredict)
@@ -15,28 +15,28 @@
 # lite_cpu_threads: 16
 # test_sequences: 1000
 # inference_repeats: 3
-# gpu_date: 2026-10-26 23:58 UTC
-# gpu_host: sh04-06n12.int
+# gpu_date: 2026-12-08 22:40 UTC
+# gpu_host: sh04-03n09.int
 # gpu_command: timing_train.py --device cuda --gpu-only --threads 16 --sizes 500,1000,2000,5000,10000,20000 --output results/parts/timing_train.gpu.tsv
 # gpu_cpu: Intel(R) Xeon(R) Gold 6426Y, 32 logical cores, 16 usable
-# gpu_slurm: job 49660578, partition akundaje, node sh04-06n12, constraint GPU_SKU:L40S&CPU_SKU:6426Y, exclusive 0
+# gpu_slurm: job 55200643, partition akundaje, node sh04-03n09, constraint GPU_SKU:L40S&CPU_SKU:6426Y, exclusive 0
 # gpu: NVIDIA L40S (45 GB, CC 8.9, CUDA driver 12.4)
 # parts: cpu timing_train.cpu.tsv, gpu timing_train.gpu.tsv
 
 ## Training
 N	seq_len	gram_gb	t_lsgkm_train	t_lite_cpu_train	t_lite_cpu_smo_train	t_lite_gpu_train	t_lite_gpu_smo_train	mem_lsgkm_mb	mem_lite_cpu_mb	mem_lite_cpu_smo_mb	mem_lite_gpu_mb	mem_lite_gpu_smo_mb	n_sv_lsgkm	n_sv_lite	t_lite_cpu_gram	t_lite_gpu_gram	lsgkm_cache_mb
-500	300	0.002	2.09	0.29	NA	0.11	NA	82	NA	NA	NA	NA	500	500	0.29	0.11	NA
-1000	300	0.007	5.26	0.68	NA	0.16	NA	95	NA	NA	NA	NA	997	997	0.67	0.14	NA
-2000	300	0.030	13.36	1.90	NA	0.30	NA	123	NA	NA	NA	NA	1968	1968	1.85	0.24	NA
-5000	300	0.186	44.38	7.78	NA	1.22	NA	238	NA	NA	NA	NA	4597	4597	7.50	0.90	NA
-10000	300	0.745	291.54	22.16	NA	4.14	NA	310	NA	NA	NA	NA	8511	8512	20.73	2.50	NA
-20000	300	2.980	701.64	65.71	NA	12.75	NA	425	NA	NA	NA	NA	15087	15087	60.03	5.78	NA
+500	300	0.002	2.10	0.31	NA	0.11	NA	82	NA	NA	NA	NA	500	500	0.30	0.10	NA
+1000	300	0.007	5.16	0.73	NA	0.15	NA	95	NA	NA	NA	NA	997	997	0.72	0.13	NA
+2000	300	0.030	13.16	1.93	NA	0.30	NA	123	NA	NA	NA	NA	1968	1968	1.88	0.25	NA
+5000	300	0.186	42.67	8.37	NA	1.27	NA	238	NA	NA	NA	NA	4597	4597	8.08	0.93	NA
+10000	300	0.745	284.77	20.19	NA	4.33	NA	310	NA	NA	NA	NA	8511	8512	18.92	2.42	NA
+20000	300	2.980	706.53	68.10	NA	13.77	NA	425	NA	NA	NA	NA	15087	15087	61.37	5.95	NA
 
 ## Inference
 N_train	n_sv	n_test	t_lsgkm_infer	t_lite_cpu_infer	t_lite_gpu_infer	t_mlsgkm_infer
-500	500	1000	5.005	1.093	1.501	2.789
-1000	997	1000	5.212	1.100	1.523	2.868
-2000	1968	1000	5.617	1.123	1.522	3.016
-5000	4597	1000	6.747	1.167	1.545	3.459
-10000	8512	1000	8.256	1.248	1.582	4.110
-20000	15087	1000	10.954	1.373	1.808	5.187
+500	500	1000	5.034	0.038	0.060	2.787
+1000	997	1000	5.241	0.044	0.057	2.872
+2000	1968	1000	5.645	0.052	0.060	3.030
+5000	4597	1000	6.704	0.069	0.066	3.472
+10000	8512	1000	8.377	0.106	0.077	4.109
+20000	15087	1000	11.163	0.182	0.096	5.193
