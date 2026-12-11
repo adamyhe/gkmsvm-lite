@@ -5,6 +5,8 @@ All notable changes to gkmsvm-lite are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
 ### Added
 
 - K-fold cross-validation (`cross_val_gkmsvm`, `cross_val_gkmsvr`, CLI `train -x` / `trainsvr -x`): stratified K-fold for classification and K-fold for SVR, computing the $N \times N$ Gram matrix once and slicing per fold for `solver="libsvm"`, and placing each positive together with its shuffled negatives when `neg_seqs="dinuc_shuffle"`.
@@ -12,6 +14,7 @@ All notable changes to gkmsvm-lite are documented here. The format follows
 - Negative sequence generation (`dinuc_shuffle` via `dinuc-shuf`, `generate_gc_matched_negatives`, CLI `gkmsvm negatives`, and `neg_seqs="dinuc_shuffle"` / `train --dinuc-shuffle`).
 - Transparent gzip support for FASTA/BED/narrowPeak/VCF/TSV I/O (detected by magic bytes on read, `.gz` extension on write).
 - CLI and API parity: `set_num_threads` / `-T`/`--threads`, `--no-header` (`predict`, `deltasvm`, `score-variants`), `--mode` (`explain`), `--batch-size` (`ism`, `explain`, `score-variants`), `.npz` support in `to-deltasvm` / `deltasvm`, `--n-components`/`--tol`/`--max-iter`/`--max-gram-gb`/`--seed` on `train`/`trainsvr`, and Linux `aarch64` wheel builds.
+- Benchmarks: refreshed Sherlock (EPYC 9384X, L40S, A100, P100) and Apple M5 benchmark results and regenerated application-note figures (including unified Fig. S3 GM12878 + CTCF scaling and Sherlock `--set`/`--gpu-only` support).
 
 ### Changed
 
@@ -152,7 +155,8 @@ Removed or renamed API:
 
 First release.
 
-[Unreleased]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.0.post1...v0.2.1
 [0.2.0.post1]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.0...v0.2.0.post1
