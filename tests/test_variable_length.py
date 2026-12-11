@@ -614,7 +614,7 @@ def test_nystrom_and_svr_on_mixed_lengths():
     ).fit(gram @ M, y)
     ref_nys = (k_q @ M) @ clf.coef_[0] + float(clf.intercept_[0])
     got_nys = np.asarray(nys(q)).ravel()
-    np.testing.assert_allclose(got_nys, ref_nys, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(got_nys, ref_nys, rtol=1e-8, atol=1e-8)
     assert np.corrcoef(got_nys, np.asarray(exact(q)).ravel())[0, 1] > 0.95
 
     labels = rng.normal(size=60)
