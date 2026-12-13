@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 
 from gkmsvm.backend import get_array_module, is_mlx
-from gkmsvm.codec import codes_to_one_hot
 from gkmsvm.explain.common import _batches, _rbf_scale
 from gkmsvm.explain.cpu import _explain_cpu
 from gkmsvm.explain.cuda import _explain_gpu
@@ -120,12 +119,7 @@ def _gkmexplain(model, x, lengths, resolved, batch_size, verbose, metal=False):
     """gkmexplain on x on the model's device (not MLX), lengths None or [B].
     metal: x and the model are a CPU copy of an MLX model's, and the l-mer
     path and the per-SV kernel run in Metal."""
-    if resolved == "importance":
-        hyp = _gkmexplain(model, x, lengths, "hypothetical", batch_size, verbose, metal)
-        # N is stored as A, so its importance goes there, as in lsgkm (and the
-        # importance then sums to score - bias)
-        return hyp * codes_to_one_hot(x, hyp.dtype)
-
+    is_importance = resolved == "importance"
     is_perturbation = resolved == "perturbation"
 
     kernel = model.kernel
@@ -138,6 +132,9 @@ def _gkmexplain(model, x, lengths, resolved, batch_size, verbose, metal=False):
     d = l if base.d is None else base.d  # -t 0 without d counts every pair
     if is_perturbation:
         table_a, table_b = _build_perturbation_tables(base._mismatch_table, l, d)
+    elif is_importance:
+        table_a = _build_alpha_table(base._mismatch_table, l, d)
+        table_b = np.zeros(l + 2, dtype=np.float64)
     else:
         table_a = _build_alpha_table(base._mismatch_table, l, d)
         table_b = _build_kappa_table(base._mismatch_table, l, d)
@@ -159,10 +156,18 @@ def _gkmexplain(model, x, lengths, resolved, batch_size, verbose, metal=False):
         table_b,
         is_perturbation,
         gamma,
+        importance=is_importance,
     )
     if A is not None:
         return _explain_with_table(
-            model, x, A, is_perturbation, batch_size, verbose, lengths
+            model,
+            x,
+            A,
+            is_perturbation,
+            batch_size,
+            verbose,
+            lengths,
+            importance=is_importance,
         )
     lmer = _explain_lmer(
         model,
@@ -176,6 +181,7 @@ def _gkmexplain(model, x, lengths, resolved, batch_size, verbose, metal=False):
         batch_size,
         verbose,
         metal,
+        importance=is_importance,
     )
     if lmer is not None:
         return lmer
@@ -241,6 +247,7 @@ def _gkmexplain(model, x, lengths, resolved, batch_size, verbose, metal=False):
                     is_perturbation,
                     wx,
                     wy_s,
+                    importance=is_importance,
                 )
             else:
                 _explain_gpu(
@@ -255,6 +262,7 @@ def _gkmexplain(model, x, lengths, resolved, batch_size, verbose, metal=False):
                     is_perturbation,
                     wx,
                     wy_s,
+                    importance=is_importance,
                 )
 
     return result

@@ -34,28 +34,164 @@ from math import comb
 import numpy as np
 from numba import njit, prange
 
-from gkmsvm.kernels.primitives import _popcount
+from gkmsvm.kernels.primitives import _popcount, _rc_window
 
 # 4^12 float64 = 128 MB; larger l falls back to the kernel path
 MAX_TABLE_L = 12
 
 
-@njit(parallel=True, cache=True)
-def _wht4(a, l):
-    """In-place unnormalized Walsh-Hadamard transform of a [4^l], one radix-4
-    pass per 2-bit digit."""
-    n = a.shape[0]
-    h = 1
-    for _ in range(l):
-        for j in prange(n // 4):
-            i = (j // h) * 4 * h + j % h
-            a0, a1, a2, a3 = a[i], a[i + h], a[i + 2 * h], a[i + 3 * h]
+@njit(inline="always")
+def _wht4_block_inplace(buf, stages):
+    """In-place radix-4 WHT over a small 1D contiguous buffer [4^stages]."""
+    n = buf.shape[0]
+    for st in range(stages):
+        sh = 2 * st
+        h = 1 << sh
+        mask = h - 1
+        for j in range(n >> 2):
+            i = ((j >> sh) << (sh + 2)) | (j & mask)
+            a0, a1, a2, a3 = buf[i], buf[i + h], buf[i + 2 * h], buf[i + 3 * h]
             s01, d01, s23, d23 = a0 + a1, a0 - a1, a2 + a3, a2 - a3
-            a[i] = s01 + s23
-            a[i + h] = d01 + d23
-            a[i + 2 * h] = s01 - s23
-            a[i + 3 * h] = d01 - d23
-        h *= 4
+            buf[i] = s01 + s23
+            buf[i + h] = d01 + d23
+            buf[i + 2 * h] = s01 - s23
+            buf[i + 3 * h] = d01 - d23
+
+
+@njit(parallel=True, cache=True)
+def _wht4_low_stages(a, s):
+    """In-place radix-4 WHT over low digits 0..s-1 in cache-resident 4^s blocks."""
+    blk = 1 << (2 * s)
+    n_blk = a.shape[0] >> (2 * s)
+    for b in prange(n_blk):
+        _wht4_block_inplace(a[b * blk : (b + 1) * blk], s)
+
+
+@njit(parallel=True, cache=True)
+def _wht4_hi_chunk(a, start_st, n_st):
+    """In-place radix-4 WHT over digits start_st .. start_st + n_st - 1.
+
+    Gathers 4^n_st strided tiles of 8 consecutive elements (1 cache line) into
+    L1, runs n_st stages in L1, and scatters back — cutting DRAM passes n_st-fold.
+    """
+    n = a.shape[0]
+    lo_sh = 2 * start_st
+    lo_span = 1 << lo_sh
+    m = 1 << (2 * n_st)
+    tile = 8 if lo_span >= 8 else lo_span
+    n_lo_tiles = lo_span // tile
+    n_hi = n >> (2 * (start_st + n_st))
+    total_jobs = n_hi * n_lo_tiles
+    for job in prange(total_jobs):
+        hi_idx = job // n_lo_tiles
+        lo_t = job - hi_idx * n_lo_tiles
+        base = (hi_idx << (lo_sh + 2 * n_st)) + lo_t * tile
+        buf = np.empty((m, tile), dtype=np.float64)
+        for r in range(m):
+            off = base + (r << lo_sh)
+            for t in range(tile):
+                buf[r, t] = a[off + t]
+        for st in range(n_st):
+            sh = 2 * st
+            h = 1 << sh
+            hmask = h - 1
+            for j in range(m >> 2):
+                i = ((j >> sh) << (sh + 2)) | (j & hmask)
+                i1, i2, i3 = i + h, i + 2 * h, i + 3 * h
+                for t in range(tile):
+                    a0, a1, a2, a3 = buf[i, t], buf[i1, t], buf[i2, t], buf[i3, t]
+                    s01, d01, s23, d23 = a0 + a1, a0 - a1, a2 + a3, a2 - a3
+                    buf[i, t] = s01 + s23
+                    buf[i1, t] = d01 + d23
+                    buf[i2, t] = s01 - s23
+                    buf[i3, t] = d01 - d23
+        for r in range(m):
+            off = base + (r << lo_sh)
+            for t in range(tile):
+                a[off + t] = buf[r, t]
+
+
+def _wht4(a, l):
+    """In-place unnormalized Walsh-Hadamard transform of a [4^l], cache-blocked."""
+    if l <= 0:
+        return
+    s = min(l, 6)  # 4^6 float64 = 32 KB in L1
+    _wht4_low_stages(a, s)
+    st = s
+    while st < l:
+        g = min(3, l - st)  # 4^3 * 8 * 8 B = 4 KB in L1
+        _wht4_hi_chunk(a, st, g)
+        st += g
+
+
+@njit(parallel=True, cache=True)
+def _wht4_hi_convolve(a, hat, l, s):
+    """Fused (H_hi x I) -> (*= hat[r_hi + r_lo]) -> (H_hi x I) on a [4^l].
+
+    With s = 6 (4^s = 4096), processes 8-element low-index cache-line tiles in
+    parallel: gathers [4^(l-s), 8] into L1/L2, runs forward H_hi, applies the
+    radial Krawtchouk spectrum, runs inverse H_hi, and writes back in 1 DRAM pass.
+    """
+    hi_st = l - s
+    m = 1 << (2 * hi_st)
+    lo_sh = 2 * s
+    lo_span = 1 << lo_sh
+    tile = 8 if lo_span >= 8 else lo_span
+    n_tiles = lo_span // tile
+    r_hi_arr = np.empty(m, dtype=np.int64)
+    for r in range(m):
+        u = np.uint32(r)
+        r_hi_arr[r] = _popcount(((u >> np.uint32(1)) | u) & np.uint32(0x55555555))
+    for lt in prange(n_tiles):
+        lo0 = lt * tile
+        r_lo = np.empty(tile, dtype=np.int64)
+        for t in range(tile):
+            u = np.uint32(lo0 + t)
+            r_lo[t] = _popcount(((u >> np.uint32(1)) | u) & np.uint32(0x55555555))
+        buf = np.empty((m, tile), dtype=np.float64)
+        for r in range(m):
+            off = (r << lo_sh) + lo0
+            for t in range(tile):
+                buf[r, t] = a[off + t]
+        # Forward H_hi
+        for st in range(hi_st):
+            sh = 2 * st
+            h = 1 << sh
+            hmask = h - 1
+            for j in range(m >> 2):
+                i = ((j >> sh) << (sh + 2)) | (j & hmask)
+                i1, i2, i3 = i + h, i + 2 * h, i + 3 * h
+                for t in range(tile):
+                    a0, a1, a2, a3 = buf[i, t], buf[i1, t], buf[i2, t], buf[i3, t]
+                    s01, d01, s23, d23 = a0 + a1, a0 - a1, a2 + a3, a2 - a3
+                    buf[i, t] = s01 + s23
+                    buf[i1, t] = d01 + d23
+                    buf[i2, t] = s01 - s23
+                    buf[i3, t] = d01 - d23
+        # Radial spectrum multiply
+        for r in range(m):
+            rh = r_hi_arr[r]
+            for t in range(tile):
+                buf[r, t] *= hat[rh + r_lo[t]]
+        # Inverse H_hi
+        for st in range(hi_st):
+            sh = 2 * st
+            h = 1 << sh
+            hmask = h - 1
+            for j in range(m >> 2):
+                i = ((j >> sh) << (sh + 2)) | (j & hmask)
+                i1, i2, i3 = i + h, i + 2 * h, i + 3 * h
+                for t in range(tile):
+                    a0, a1, a2, a3 = buf[i, t], buf[i1, t], buf[i2, t], buf[i3, t]
+                    s01, d01, s23, d23 = a0 + a1, a0 - a1, a2 + a3, a2 - a3
+                    buf[i, t] = s01 + s23
+                    buf[i1, t] = d01 + d23
+                    buf[i2, t] = s01 - s23
+                    buf[i3, t] = d01 - d23
+        for r in range(m):
+            off = (r << lo_sh) + lo0
+            for t in range(tile):
+                a[off + t] = buf[r, t]
 
 
 def _krawtchouk_spectrum(table: np.ndarray, l: int) -> np.ndarray:
@@ -116,6 +252,21 @@ def _accum_unweighted(V, packed, coef, n):
 
 
 @njit(cache=True)
+def _accum_unweighted_rc(V, packed, coef, l, n):
+    """Accumulate both forward V[k] and RC V[rc(k)] in one pass (faster than
+    scanning all 4^l entries in _fold_rc_V_numba when S * W < 4^l / 2)."""
+    S, W = packed.shape
+    lim = np.uint32(n)
+    for s in range(S):
+        c = coef[s]
+        for i in range(W):
+            k = packed[s, i]
+            if k < lim:
+                V[k] += c
+                V[_rc_window(k, l)] += c
+
+
+@njit(cache=True)
 def _accum_weighted(V, packed, coef, wx, n):
     """Accumulate V[k] += coef[s] * wx[row, i] for each valid packed window k < n."""
     S, W = packed.shape
@@ -130,19 +281,75 @@ def _accum_weighted(V, packed, coef, wx, n):
                 V[k] += c * wx[wr, i]
 
 
-def sv_lmer_weights(kernel, sv_packed, sv_rc_packed, sv_weights) -> np.ndarray:
+@njit(cache=True)
+def _accum_weighted_rc(V, packed, coef, wx, l, n):
+    """Weighted forward + RC accumulation in one pass when S * W < 4^l / 2."""
+    S, W = packed.shape
+    lim = np.uint32(n)
+    w_multi = wx.shape[0] > 1
+    for s in range(S):
+        c = coef[s]
+        wr = s if w_multi else 0
+        for i in range(W):
+            k = packed[s, i]
+            if k < lim:
+                val = c * wx[wr, i]
+                V[k] += val
+                V[_rc_window(k, l)] += val
+
+
+@njit(parallel=True, cache=True)
+def _fold_rc_V_numba(V, l):
+    """V[v] <- V[v] + V[rc(v)] in parallel (each pair touched once, race-free)."""
+    n = V.shape[0]
+    for u in prange(n):
+        u32 = np.uint32(u)
+        rc_u = _rc_window(u32, l)
+        if u32 < rc_u:
+            s = V[u] + V[rc_u]
+            V[u] = s
+            V[rc_u] = s
+        elif u32 == rc_u:
+            V[u] *= 2.0
+
+
+def sv_lmer_weights(
+    kernel, sv_packed, sv_rc_packed, sv_weights, *, rc_from_fwd: bool = False
+) -> np.ndarray:
     """V [4^l] float64: V[v] = sum_sv c_sv (window-weighted occurrences of l-mer v
-    in the SV's forward windows and, with sv_rc_packed, its RC ones), from
-    packed SV windows on CPU and sv_weights [S] c_sv."""
-    n = 4**kernel.l
+    in the SV's forward windows and, with sv_rc_packed or rc_from_fwd, its RC ones),
+    from packed SV windows on CPU and sv_weights [S] c_sv."""
+    l = kernel.l
+    n = 4**l
     coef = np.ascontiguousarray(sv_weights, dtype=np.float64)
     # Window weights follow each SV's own windows; an RC window carries the
     # weight of the forward window it came from (row_weights, rc=True). PAD
     # (past a shorter SV's windows) is left out (k >= n).
     V = np.empty(n, dtype=np.float64)
     _zero_array(V)
+    if rc_from_fwd and kernel.include_rc:
+        packed = np.ascontiguousarray(sv_packed, dtype=np.uint32)
+        w = kernel.row_weights(packed, rc=False)
+        if packed.size < (n >> 3):
+            if w is None:
+                _accum_unweighted_rc(V, packed, coef, l, n)
+            else:
+                _accum_weighted_rc(
+                    V, packed, coef, np.ascontiguousarray(w, dtype=np.uint8), l, n
+                )
+        else:
+            if w is None:
+                _accum_unweighted(V, packed, coef, n)
+            else:
+                _accum_weighted(
+                    V, packed, coef, np.ascontiguousarray(w, dtype=np.uint8), n
+                )
+            _fold_rc_V_numba(V, l)
+        return V
     blocks = [(sv_packed, False)] + (
-        [(sv_rc_packed, True)] if sv_rc_packed is not None else []
+        [(sv_rc_packed, True)]
+        if (not rc_from_fwd and sv_rc_packed is not None)
+        else []
     )
     for packed, rc in blocks:
         packed = np.ascontiguousarray(packed, dtype=np.uint32)
@@ -150,11 +357,15 @@ def sv_lmer_weights(kernel, sv_packed, sv_rc_packed, sv_weights) -> np.ndarray:
         if w is None:
             _accum_unweighted(V, packed, coef, n)
         else:
-            _accum_weighted(V, packed, coef, np.ascontiguousarray(w, dtype=np.uint8), n)
+            _accum_weighted(
+                V, packed, coef, np.ascontiguousarray(w, dtype=np.uint8), n
+            )
     return V
 
 
-def build_lmer_table(kernel, sv_packed, sv_rc_packed, sv_weights) -> np.ndarray | None:
+def build_lmer_table(
+    kernel, sv_packed, sv_rc_packed, sv_weights, *, rc_from_fwd: bool = False
+) -> np.ndarray | None:
     """Table w over all 4^l packed l-mers, or None if the kernel has no table.
 
     sv_packed, sv_rc_packed: [S, W] uint32 packed SV windows (forward and RC;
@@ -165,9 +376,15 @@ def build_lmer_table(kernel, sv_packed, sv_rc_packed, sv_weights) -> np.ndarray 
     table = getattr(kernel, "_mismatch_table", None)
     if l > MAX_TABLE_L or table is None:
         return None
-    fv = sv_lmer_weights(kernel, sv_packed, sv_rc_packed, sv_weights)
+    fv = sv_lmer_weights(
+        kernel, sv_packed, sv_rc_packed, sv_weights, rc_from_fwd=rc_from_fwd
+    )
     hat = _krawtchouk_spectrum(table, l)
-    _wht4(fv, l)
-    _apply_radial_spectrum(fv, hat)
-    _wht4(fv, l)
+    s = min(l, 6)
+    _wht4_low_stages(fv, s)
+    if l > s:
+        _wht4_hi_convolve(fv, hat, l, s)
+    else:
+        _apply_radial_spectrum(fv, hat)
+    _wht4_low_stages(fv, s)
     return fv

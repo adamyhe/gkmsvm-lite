@@ -17,7 +17,12 @@ from gkmsvm.explain.common import (
     _rbf_weights_of,
     _sv_weights,
 )
-from gkmsvm.explain.cpu import _dense_V, _explain_index_cpu, _explain_lmer_cpu
+from gkmsvm.explain.cpu import (
+    _dense_V,
+    _explain_index_cpu,
+    _explain_lmer_cpu,
+    _precompute_mask_mismatches,
+)
 from gkmsvm.explain.cuda import _dense_V_gpu, _explain_lmer_gpu
 from gkmsvm.explain.metal import _explain_lmer_metal
 from gkmsvm.kernels.packed import PAD_WINDOW
@@ -76,6 +81,8 @@ def _explain_lmer(
     batch_size,
     verbose,
     metal=False,
+    *,
+    importance=False,
 ):
     """GkmExplain through the SVs' l-mer weights, or None when it doesn't apply.
 
@@ -125,11 +132,13 @@ def _explain_lmer(
     else:
         V = _explain_V(model)
     # Cached so the Metal path's device copies (keyed by the masks) are reused
-    key = ("explain_masks", perturbation, dmax)
+    key = ("explain_masks", perturbation, importance, dmax)
     if key not in model._sv_cache:
         nonzero = np.maximum(np.abs(table_a), np.abs(table_b))
-        model._sv_cache[key] = lmer_index.neighbor_masks(l, nonzero, dmax)
-    masks, levels = model._sv_cache[key]
+        m_arr, lv_arr = lmer_index.neighbor_masks(l, nonzero, dmax)
+        mm_pos, mm_del = _precompute_mask_mismatches(m_arr, lv_arr, l)
+        model._sv_cache[key] = (m_arr, lv_arr, mm_pos, mm_del)
+    masks, levels, mm_pos, mm_del = model._sv_cache[key]
 
     if get_array_module(x) is not np:  # (MLX reaches here as NumPy, metal=True)
         return _explain_lmer_cuda(
@@ -148,6 +157,7 @@ def _explain_lmer(
             batch_size,
             verbose,
             perturbation,
+            importance=importance,
         )
     seqlen = x.shape[-1]
     parts = []
@@ -184,6 +194,7 @@ def _explain_lmer(
                     wr,
                     model._sv_cache,
                     defer=True,
+                    importance=importance,
                 )
                 parts.extend(f() for f in pending)
                 pending = [job]
@@ -195,6 +206,8 @@ def _explain_lmer(
                         Vr if Vr.ndim == 2 else Vr[None],
                         masks,
                         levels,
+                        mm_pos,
+                        mm_del,
                         table_a,
                         table_b,
                         l,
@@ -202,6 +215,7 @@ def _explain_lmer(
                         perturbation,
                         n_split,
                         wr,
+                        importance,
                     )
                 )
             else:
@@ -214,6 +228,8 @@ def _explain_lmer(
                         np.ascontiguousarray(w_sub),
                         masks,
                         levels,
+                        mm_pos,
+                        mm_del,
                         table_a,
                         table_b,
                         l,
@@ -222,6 +238,7 @@ def _explain_lmer(
                         n_split,
                         wx,
                         index.vals,
+                        importance,
                     )
                 )
 
@@ -272,6 +289,8 @@ def _explain_lmer_cuda(
     batch_size,
     verbose,
     perturbation,
+    *,
+    importance=False,
 ):
     """_explain_lmer's loop on CUDA (_explain_lmer_gpu); V, the masks and the
     l-mer index's arrays are uploaded once and kept in the model's caches.
@@ -291,7 +310,7 @@ def _explain_lmer_cuda(
         offsets, ids, _, _, vals = index._arrays("cuda")
         coef_d = cp.asarray(coef)
         inv_ds_d = cp.asarray(inv_ds)
-    mask_key = ("explain_masks_cuda", l, len(masks))
+    mask_key = ("explain_masks_cuda", l, len(masks), perturbation, importance)
     if mask_key not in c:
         c[mask_key] = (cp.asarray(masks), cp.asarray(levels))
     masks, levels = c[mask_key]
@@ -335,6 +354,7 @@ def _explain_lmer_cuda(
                         perturbation,
                         wx if wx.shape[0] == 1 else wx[r],
                         vals,
+                        importance=importance,
                     )
                 continue
         out[b0 : b0 + batch_size] = _explain_lmer_gpu(
@@ -353,6 +373,7 @@ def _explain_lmer_cuda(
             perturbation,
             wx,
             vals,
+            importance=importance,
         )
     return out
 

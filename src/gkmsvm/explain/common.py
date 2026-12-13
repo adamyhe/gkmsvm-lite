@@ -98,6 +98,8 @@ def _explain_V(model):
     c = model._sv_cache
     if "explain_V" not in c:
         coef, inv_ds = _sv_weights(model)
-        fwd, rc = (None if p is None else to_cpu(p) for p in model._sv_packed())
-        c["explain_V"] = sv_lmer_weights(model.kernel.base, fwd, rc, coef * inv_ds)
+        fwd, _ = model._sv_packed()
+        c["explain_V"] = sv_lmer_weights(
+            model.kernel.base, to_cpu(fwd), None, coef * inv_ds, rc_from_fwd=True
+        )
     return c["explain_V"]

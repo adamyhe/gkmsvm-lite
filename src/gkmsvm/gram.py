@@ -105,7 +105,10 @@ def compute_gram(
             e = min(r + rows, N)
             c = r if symmetric else 0
             # (MLX queries every column: no diag_offset in Metal)
-            tile = index.pairwise(bx[r:e], r if symmetric and not mlx else None)[:, c:]
+            if symmetric and not mlx:
+                tile = index.pairwise(bx[r:e], r, trim=True)
+            else:
+                tile = index.pairwise(bx[r:e])[:, c:]
             tile = tile_float(tile)
             if base.normalize:
                 tile *= inv_x[r:e, None]

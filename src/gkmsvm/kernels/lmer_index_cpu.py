@@ -8,45 +8,101 @@ from numba import njit, prange
 
 
 @njit(cache=True)
-def _counting_sort(keys, ids, offsets):
-    """ids reordered by key (stable), given the key offsets."""
+def _build_csr_counts(by, by_rc, n_lmers):
+    """Pass 1 of direct CSR build: count occurrences of each l-mer in by and
+    optional by_rc without concatenating or copying."""
+    S, W = by.shape
+    has_rc = by_rc.shape[1] > 0
+    counts = np.zeros(n_lmers, dtype=np.int64)
+    for s in range(S):
+        for i in range(W):
+            u = np.int64(by[s, i])
+            if u < n_lmers:
+                counts[u] += 1
+        if has_rc:
+            for i in range(W):
+                u = np.int64(by_rc[s, i])
+                if u < n_lmers:
+                    counts[u] += 1
+    return counts
+
+
+@njit(cache=True)
+def _build_csr_fill(by, by_rc, wy, wy_rc, offsets, ids, vals, n_lmers):
+    """Pass 2 of direct CSR build: fill ids (and optional vals) in ascending
+    column order directly from by/by_rc (one pass, zero intermediate key/id
+    buffers)."""
+    S, W = by.shape
+    has_rc = by_rc.shape[1] > 0
+    weighted = vals.shape[0] > 0
+    wy_multi = wy.shape[0] > 1
+    wy_rc_multi = wy_rc.shape[0] > 1
     fill = offsets[:-1].copy()
-    out = np.empty_like(ids)
-    for i in range(keys.shape[0]):
-        k = keys[i]
-        out[fill[k]] = ids[i]
-        fill[k] += 1
-    return out
+    for s in range(S):
+        ws_idx = np.int64(s) if wy_multi else np.int64(0)
+        for i in range(W):
+            u = np.int64(by[s, i])
+            if u < n_lmers:
+                pos = fill[u]
+                ids[pos] = s
+                if weighted:
+                    vals[pos] = wy[ws_idx, i]
+                fill[u] = pos + 1
+        if has_rc:
+            wr_idx = np.int64(s) if wy_rc_multi else np.int64(0)
+            for i in range(W):
+                u = np.int64(by_rc[s, i])
+                if u < n_lmers:
+                    pos = fill[u]
+                    ids[pos] = s
+                    if weighted:
+                        vals[pos] = wy_rc[wr_idx, i]
+                    fill[u] = pos + 1
 
 
 @njit(inline="always")
-def _add_window(acc, w, scale, offsets, ids, vals, masks, weights, n_lmers, lo=0):
-    """acc[s] += scale * K_raw(window w, s) for columns s >= lo; vals: the
-    entries' window weights (empty: all 1). Each l-mer's entries are sorted by
-    column, so its scan runs down from the last and stops below lo."""
+def _add_window(
+    acc, w, scale, offsets, ids, vals, masks, weights, n_lmers, lo=0, col_start=0
+):
+    """acc[s - col_start] += scale * K_raw(window w, s) for columns s >= lo;
+    vals: the entries' window weights (empty: all 1). Each l-mer's entries are
+    sorted by column, so its scan runs down from the last and stops below lo."""
     weighted = vals.shape[0] > 0
     if np.int64(w) >= n_lmers:  # padding window
         return
     for t in range(masks.shape[0]):
         v = np.int64(w ^ masks[t])
         wt = scale * weights[t]
-        for e in range(offsets[v + 1] - 1, offsets[v] - 1, -1):
-            s = ids[e]
+        for e in range(np.int64(offsets[v + 1]) - 1, np.int64(offsets[v]) - 1, -1):
+            s = np.int64(ids[e])
             if s < lo:
                 break
-            acc[s] += wt * vals[e] if weighted else wt
+            acc[s - col_start] += wt * vals[e] if weighted else wt
 
 
 @njit(parallel=True, cache=True)
 def _query_cpu(
-    bx, offsets, ids, vals, masks, weights, n_lmers, S, n_split, wx, diag_offset
+    bx,
+    offsets,
+    ids,
+    vals,
+    masks,
+    weights,
+    n_lmers,
+    S,
+    n_split,
+    wx,
+    diag_offset,
+    col_start=0,
 ):
     """Each row's windows in n_split chunks (so few rows still use every
     thread), each accumulating into its own row of partial sums. wx: the
     query windows' weights, [B or 1, W] ([1, 0]: all 1). diag_offset >= 0:
-    row b only gets columns >= diag_offset + b (the rest stay 0)."""
+    row b only gets columns >= diag_offset + b; col_start trims columns
+    0..col_start-1 from the output."""
     B, W = bx.shape
-    part = np.zeros((B * n_split, S), dtype=np.float64)
+    n_cols = S - col_start
+    part = np.zeros((B * n_split, n_cols), dtype=np.float64)
     step = (W + n_split - 1) // n_split
     for task in prange(B * n_split):
         # Rows interleaved first and last (0, B-1, 1, B-2, ...): the workqueue
@@ -60,11 +116,21 @@ def _query_cpu(
         for i in range(c * step, min(W, (c + 1) * step)):
             scale = wb[i] if wb.shape[0] > 0 else 1.0
             _add_window(
-                acc, bx[b, i], scale, offsets, ids, vals, masks, weights, n_lmers, lo
+                acc,
+                bx[b, i],
+                scale,
+                offsets,
+                ids,
+                vals,
+                masks,
+                weights,
+                n_lmers,
+                lo,
+                col_start,
             )
     if n_split == 1:
         return part
-    return part.reshape(B, n_split, S).sum(axis=1)
+    return part.reshape(B, n_split, n_cols).sum(axis=1)
 
 
 @njit(parallel=True, cache=True, fastmath={"nsz", "arcp", "contract", "reassoc"})
@@ -326,32 +392,56 @@ def _query_mutants_cpu(
     gamma,
     n_tasks,
 ):
-    """[4, L, B] ISM deltas: f(mutant) - ref_score[b], with
-    f = sum_s coef_s f(K_raw(mutant, s) inv_dmut inv_ds[s]) as in _query_reduce_cpu.
+    """[4, L, B] ISM deltas: f(mutant) - f(ref), with
+    f = sum_s coef_s f(K_raw(mutant, s) inv_dmut inv_ds[s]).
 
-    K_raw(mutant, s) = ref[b, s] + K_raw(new[v, p, b], s) - K_raw(old[p, b], s): old
-    [L, B, l] and new [4, L, B, l] hold the windows covering position p. A base
-    with the reference's windows and norm (the reference base) gets 0; an N
-    replaced by A keeps the forward windows (N packs as A) but not the norm.
-    slot_wt [L, 1 or B, l]: the window weights of those windows (0 for padding;
-    [L, 1, 0] when unweighted).
+    Processes contiguous position chunks per sequence so d_old slides by at
+    most one leaving and one entering window per position (2 CSR scans instead
+    of l), while bounding floating-point drift to the chunk length. Non-RBF
+    reduces only non-zero delta SVs; RBF precomputes f_ref once per chunk and
+    skips SVs where both ref[b, s] and delta[s] are zero.
     """
-    L, B = old.shape[0], old.shape[1]
+    L, B, l = old.shape
+    W = L - l + 1
     S = inv_ds.shape[0]
     rbf = not np.isnan(gamma)
     floor = np.exp(-gamma) if rbf else 1.0
-    out = np.zeros((4, L, B))
-    for task in prange(n_tasks):
-        d_old = np.zeros(S)
-        tmp = np.empty(S)
-        for item in range(task, L * B, n_tasks):
-            p, b = item // B, item % B
-            rowwt = slot_wt[p, min(np.int64(b), slot_wt.shape[1] - 1)]
+    out = np.zeros((4, L, B), dtype=np.float64)
+    if L == 0 or B == 0:
+        return out
+    chunk = min(32, max(8, (L * B) // max(1, 2 * n_tasks)))
+    n_chunks = (L + chunk - 1) // chunk
+    total_chunks = B * n_chunks
+    n_workers = min(n_tasks, total_chunks)
+    weighted_slot = slot_wt.shape[2] > 0
+    for task in prange(n_workers):
+        d_old = np.zeros(S, dtype=np.float64)
+        tmp = np.empty(S, dtype=np.float64)
+        f_ref = np.empty(S if rbf else 1, dtype=np.float64)
+        for cid in range(task, total_chunks, n_workers):
+            b = cid // n_chunks
+            c_idx = cid - b * n_chunks
+            p0 = c_idx * chunk
+            p1 = min(p0 + chunk, L)
+            dx = inv_dx[b]
+            w_row = min(np.int64(b), slot_wt.shape[1] - 1)
+            raw_ref = 0.0
+            if rbf:
+                g_ref = gamma * dx
+                for j in range(S):
+                    rj = ref[b, j]
+                    f_ref[j] = np.exp(g_ref * rj * inv_ds[j]) if rj != 0.0 else 1.0
+            else:
+                for j in range(S):
+                    rj = ref[b, j]
+                    if rj != 0.0:
+                        raw_ref += coef[j] * inv_ds[j] * rj
+            d_old[:] = 0.0
             _add_hits(
                 d_old,
-                old[p, b],
+                old[p0, b],
                 -1.0,
-                rowwt,
+                slot_wt[p0, w_row],
                 offsets,
                 ids,
                 vals,
@@ -359,36 +449,88 @@ def _query_mutants_cpu(
                 weights,
                 n_lmers,
             )
-            for v in range(4):
-                # Window 0 always covers p
-                if new[v, p, b, 0] == old[p, b, 0] and inv_dmut[v, p, b] == inv_dx[b]:
-                    continue
-                tmp[:] = d_old
-                _add_hits(
-                    tmp,
-                    new[v, p, b],
-                    1.0,
-                    rowwt,
-                    offsets,
-                    ids,
-                    vals,
-                    masks,
-                    weights,
-                    n_lmers,
-                )
-                scale = inv_dmut[v, p, b]
-                total = 0.0
-                if rbf:
-                    g = gamma * scale
-                    for j in range(S):
-                        total += coef[j] * np.exp(g * (ref[b, j] + tmp[j]) * inv_ds[j])
-                    total *= floor
-                else:
-                    for j in range(S):
-                        total += coef[j] * (ref[b, j] + tmp[j]) * inv_ds[j]
-                    total *= scale
-                out[v, p, b] = total - ref_score[b]
-            d_old[:] = 0.0
+            for p in range(p0, p1):
+                rowwt = slot_wt[p, w_row]
+                if p > p0:
+                    if p - l >= 0:
+                        u_leave = old[p - 1, b, 0]
+                        if np.int64(u_leave) < n_lmers:
+                            sc = slot_wt[p - 1, w_row, 0] if weighted_slot else 1.0
+                            _add_window(
+                                d_old,
+                                u_leave,
+                                sc,
+                                offsets,
+                                ids,
+                                vals,
+                                masks,
+                                weights,
+                                n_lmers,
+                            )
+                    if p < W:
+                        slot_in = p if p < l else l - 1
+                        u_enter = old[p, b, slot_in]
+                        if np.int64(u_enter) < n_lmers:
+                            sc = -rowwt[slot_in] if weighted_slot else -1.0
+                            _add_window(
+                                d_old,
+                                u_enter,
+                                sc,
+                                offsets,
+                                ids,
+                                vals,
+                                masks,
+                                weights,
+                                n_lmers,
+                            )
+                for v in range(4):
+                    scale = inv_dmut[v, p, b]
+                    same_win = new[v, p, b, 0] == old[p, b, 0]
+                    if same_win:
+                        if scale == dx:
+                            continue
+                        if rbf:
+                            g = gamma * scale
+                            total = 0.0
+                            for j in range(S):
+                                rj = ref[b, j]
+                                if rj != 0.0:
+                                    total += coef[j] * (
+                                        np.exp(g * rj * inv_ds[j]) - f_ref[j]
+                                    )
+                            out[v, p, b] = floor * total
+                        else:
+                            out[v, p, b] = raw_ref * (scale - dx)
+                        continue
+                    tmp[:] = d_old
+                    _add_hits(
+                        tmp,
+                        new[v, p, b],
+                        1.0,
+                        rowwt,
+                        offsets,
+                        ids,
+                        vals,
+                        masks,
+                        weights,
+                        n_lmers,
+                    )
+                    if rbf:
+                        g = gamma * scale
+                        total = 0.0
+                        for j in range(S):
+                            kj = ref[b, j] + tmp[j]
+                            total += coef[j] * (
+                                np.exp(g * kj * inv_ds[j]) - f_ref[j]
+                            )
+                        out[v, p, b] = floor * total
+                    else:
+                        dk_dot = 0.0
+                        for j in range(S):
+                            tj = tmp[j]
+                            if tj != 0.0:
+                                dk_dot += coef[j] * inv_ds[j] * tj
+                        out[v, p, b] = scale * dk_dot + raw_ref * (scale - dx)
     return out
 
 

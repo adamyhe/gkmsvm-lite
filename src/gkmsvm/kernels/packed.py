@@ -17,7 +17,10 @@ pads first). Every kernel skips PAD explicitly; a row's windows and, for
 
 from __future__ import annotations
 
+from functools import cache
+
 import numpy as np
+from numba import njit, prange
 
 from gkmsvm.backend import float_dtype, get_array_module, is_mlx, to_cpu
 from gkmsvm.kernels.base import GkmKernel
@@ -37,20 +40,237 @@ PAD_WINDOW = np.uint32(0xFFFFFFFF)
 MAX_L = 15
 
 
+_PAD = PAD_WINDOW
+
+
+@njit(inline="always")
+def _rc_u32(w, l):
+    out = np.uint32(0)
+    for k in range(l):
+        out |= (np.uint32(3) - ((w >> np.uint32(2 * k)) & np.uint32(3))) << np.uint32(
+            2 * (l - 1 - k)
+        )
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _pack_cpu(codes, l, lengths, has_len):
+    """[B, W] uint32 packed windows via O(1)/window rolling shift register."""
+    B, L = codes.shape
+    W = L - l + 1
+    out = np.empty((B, W), dtype=np.uint32)
+    shift = np.uint32(2 * (l - 1))
+    for b in prange(B):
+        n = W
+        if has_len:
+            n = lengths[b] - l + 1
+            if n < 0:
+                n = 0
+            elif n > W:
+                n = W
+        if n > 0:
+            w = np.uint32(0)
+            for k in range(l):
+                w |= np.uint32(codes[b, k]) << np.uint32(2 * k)
+            out[b, 0] = w
+            for i in range(1, n):
+                w = (w >> np.uint32(2)) | (np.uint32(codes[b, i + l - 1]) << shift)
+                out[b, i] = w
+        for i in range(n, W):
+            out[b, i] = _PAD
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _pack_both_cpu(codes, l, lengths, has_len):
+    """([B, W] fwd, [B, W] rc) uint32 packed windows in one rolling pass."""
+    B, L = codes.shape
+    W = L - l + 1
+    fwd = np.empty((B, W), dtype=np.uint32)
+    rc = np.empty((B, W), dtype=np.uint32)
+    shift = np.uint32(2 * (l - 1))
+    mask = np.uint32((1 << (2 * l)) - 1)
+    for b in prange(B):
+        n = W
+        if has_len:
+            n = lengths[b] - l + 1
+            if n < 0:
+                n = 0
+            elif n > W:
+                n = W
+        for j in range(W - n):
+            rc[b, j] = _PAD
+        if n > 0:
+            w = np.uint32(0)
+            rw = np.uint32(0)
+            for k in range(l):
+                c = np.uint32(codes[b, k])
+                w |= c << np.uint32(2 * k)
+                rw |= (np.uint32(3) - c) << np.uint32(2 * (l - 1 - k))
+            fwd[b, 0] = w
+            rc[b, W - 1] = rw
+            for i in range(1, n):
+                c = np.uint32(codes[b, i + l - 1])
+                w = (w >> np.uint32(2)) | (c << shift)
+                rw = ((rw << np.uint32(2)) & mask) | (np.uint32(3) - c)
+                fwd[b, i] = w
+                rc[b, W - 1 - i] = rw
+        for i in range(n, W):
+            fwd[b, i] = _PAD
+    return fwd, rc
+
+
+@njit(parallel=True, cache=True)
+def _rc_windows_cpu(packed, l):
+    """Reverse-complement packed [B, W] uint32 windows in parallel (zero temps)."""
+    B, W = packed.shape
+    out = np.empty((B, W), dtype=np.uint32)
+    for b in prange(B):
+        for i in range(W):
+            u = packed[b, i]
+            out[b, W - 1 - i] = _PAD if u == _PAD else _rc_u32(u, l)
+    return out
+
+
+_PACK_CUDA_SRC = r"""
+extern "C" __global__
+void pack_windows_cuda(
+    const unsigned char* __restrict__ codes,
+    unsigned int* __restrict__ fwd,
+    unsigned int* __restrict__ rc,
+    const long long* __restrict__ lengths,
+    const int B,
+    const int L,
+    const int W,
+    const int l,
+    const int do_rc,
+    const int has_len
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)B * W;
+    if (idx >= total) return;
+    int b = (int)(idx / W);
+    int i = (int)(idx - (long long)b * W);
+    int n = W;
+    if (has_len) {
+        long long nn = lengths[b] - l + 1;
+        n = nn < 0 ? 0 : (nn > W ? W : (int)nn);
+    }
+    if (i >= n) {
+        fwd[idx] = 0xFFFFFFFFu;
+        if (do_rc) rc[(long long)b * W + (W - 1 - i)] = 0xFFFFFFFFu;
+        return;
+    }
+    const unsigned char* row = codes + (long long)b * L + i;
+    unsigned int w = 0u, rw = 0u;
+    for (int k = 0; k < l; k++) {
+        unsigned int c = (unsigned int)row[k];
+        w |= c << (2 * k);
+        if (do_rc) rw |= (3u - c) << (2 * (l - 1 - k));
+    }
+    fwd[idx] = w;
+    if (do_rc) rc[(long long)b * W + (W - 1 - i)] = rw;
+}
+
+extern "C" __global__
+void rc_windows_cuda(
+    const unsigned int* __restrict__ packed,
+    unsigned int* __restrict__ out,
+    const int B,
+    const int W,
+    const int l
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)B * W;
+    if (idx >= total) return;
+    int b = (int)(idx / W);
+    int i = (int)(idx - (long long)b * W);
+    unsigned int u = packed[idx];
+    unsigned int res = 0xFFFFFFFFu;
+    if (u != 0xFFFFFFFFu) {
+        res = 0u;
+        for (int k = 0; k < l; k++) {
+            res |= (3u - ((u >> (2 * k)) & 3u)) << (2 * (l - 1 - k));
+        }
+    }
+    out[(long long)b * W + (W - 1 - i)] = res;
+}
+"""
+
+
+@cache
+def _pack_cuda_module():
+    import cupy as cp
+
+    return cp.RawModule(code=_PACK_CUDA_SRC)
+
+
+def _pack_cuda(codes, l, lengths_cpu, do_rc):
+    import cupy as cp
+
+    codes = cp.ascontiguousarray(codes, dtype=cp.uint8)
+    B, L = codes.shape
+    W = L - l + 1
+    fwd = cp.empty((B, W), dtype=cp.uint32)
+    rc = cp.empty((B, W), dtype=cp.uint32) if do_rc else cp.empty(1, dtype=cp.uint32)
+    total = B * W
+    if total > 0:
+        has_len = lengths_cpu is not None
+        lengths_d = (
+            cp.asarray(lengths_cpu, dtype=cp.int64)
+            if has_len
+            else cp.empty(1, dtype=cp.int64)
+        )
+        block = 256
+        grid = (total + block - 1) // block
+        _pack_cuda_module().get_function("pack_windows_cuda")(
+            (grid,),
+            (block,),
+            (
+                codes,
+                fwd,
+                rc,
+                lengths_d,
+                np.int32(B),
+                np.int32(L),
+                np.int32(W),
+                np.int32(l),
+                np.int32(1 if do_rc else 0),
+                np.int32(1 if has_len else 0),
+            ),
+        )
+    return (fwd, rc) if do_rc else fwd
+
+
 def _rc_windows(packed, l):
     """Packed windows of the reverse complement: window j is window W-1-j with
     its bases complemented (b ^ 3: A<->T, C<->G) and in reverse order. PAD
     stays PAD, so a padded row's RC holds its pads first."""
-    xp = get_array_module(packed)
-    rev = packed[:, ::-1]
-    u = rev ^ xp.uint32((1 << (2 * l)) - 1)
-    out = xp.zeros_like(u)
-    for k in range(l):
-        out |= ((u >> xp.uint32(2 * k)) & xp.uint32(3)) << xp.uint32(2 * (l - 1 - k))
-    pad = rev == PAD_WINDOW
-    if bool(pad.any()):
-        out = xp.where(pad, PAD_WINDOW, out)
-    return xp.ascontiguousarray(out)
+    dev = device_of(packed)
+    if dev == "cpu":
+        return _rc_windows_cpu(np.ascontiguousarray(packed, dtype=np.uint32), l)
+    if dev == "mlx":
+        import mlx.core as mx
+
+        mx.eval(packed)
+        return mx.array(
+            _rc_windows_cpu(np.ascontiguousarray(np.asarray(packed), dtype=np.uint32), l)
+        )
+    import cupy as cp
+
+    packed = cp.ascontiguousarray(packed, dtype=cp.uint32)
+    B, W = packed.shape
+    out = cp.empty((B, W), dtype=cp.uint32)
+    total = B * W
+    if total > 0:
+        block = 256
+        grid = (total + block - 1) // block
+        _pack_cuda_module().get_function("rc_windows_cuda")(
+            (grid,),
+            (block,),
+            (packed, out, np.int32(B), np.int32(W), np.int32(l)),
+        )
+    return out
 
 
 def is_padded(packed) -> bool:
@@ -127,6 +347,14 @@ class PackedGkmKernel(GkmKernel):
                 f"Sequence length {L} is shorter than window length {self.l}"
             )
 
+    def _validate_lengths(self, lengths, B: int, L: int):
+        if lengths is None:
+            return None
+        lengths = np.asarray(to_cpu(lengths), dtype=np.int64)
+        if lengths.shape != (B,) or (lengths > L).any() or (lengths < 0).any():
+            raise ValueError(f"lengths must be [{B}] values in 0..{L}")
+        return lengths if (lengths < L).any() else None
+
     def pack(self, x, lengths=None):
         """[B, W] uint32 packed windows of x, on x's device.
 
@@ -139,29 +367,19 @@ class PackedGkmKernel(GkmKernel):
 
         B, L = x.shape[0], x.shape[-1]
         self._check_length(L)
-        W = L - self.l + 1
         dev = device_of(x)
-        xp = np if dev == "mlx" else get_array_module(x)
+        lens = self._validate_lengths(lengths, B, L)
+        if dev == "cuda":
+            return _pack_cuda(to_codes(x), self.l, lens, do_rc=False)
         if dev == "mlx":
-            # Packing runs on the host: read x there without a copy (unified
-            # memory) and take its codes in NumPy, rather than wait on an argmax
-            # launched on the GPU for them (~17 ms for 2,000 x 300 bp, M5)
+            # Packing runs on the host: read x without a copy (unified memory)
             import mlx.core as mx
 
             mx.eval(x)
             x = np.asarray(x)
-        base = to_codes(x).astype(xp.uint32)
-        packed = xp.zeros((B, W), dtype=xp.uint32)
-        for k in range(self.l):
-            packed |= base[:, k : k + W] << xp.uint32(2 * k)
-        if lengths is not None:
-            lengths = np.asarray(to_cpu(lengths), dtype=np.int64)
-            if lengths.shape != (B,) or (lengths > L).any() or (lengths < 0).any():
-                raise ValueError(f"lengths must be [{B}] values in 0..{L}")
-            if (lengths < L).any():
-                n = xp.asarray(np.clip(lengths - self.l + 1, 0, None))
-                past = xp.arange(W)[None, :] >= n[:, None]
-                packed = xp.where(past, PAD_WINDOW, packed).astype(xp.uint32)
+        codes = np.ascontiguousarray(to_codes(x), dtype=np.uint8)
+        lens_arr = np.empty(0, dtype=np.int64) if lens is None else lens
+        packed = _pack_cpu(codes, self.l, lens_arr, lens is not None)
         if dev == "mlx":
             import mlx.core as mx
 
@@ -177,14 +395,29 @@ class PackedGkmKernel(GkmKernel):
         would give A on both strands, and an RC block that isn't the reverse
         complement of the forward one.
         """
-        fwd = self.pack(x, lengths)
         if not self.include_rc:
-            return fwd, None
-        if device_of(fwd) == "mlx":
+            return self.pack(x, lengths), None
+        from gkmsvm.codec import to_codes
+
+        B, L = x.shape[0], x.shape[-1]
+        self._check_length(L)
+        dev = device_of(x)
+        lens = self._validate_lengths(lengths, B, L)
+        if dev == "cuda":
+            return _pack_cuda(to_codes(x), self.l, lens, do_rc=True)
+        if dev == "mlx":
             import mlx.core as mx
 
-            return fwd, mx.array(_rc_windows(np.asarray(fwd), self.l))
-        return fwd, _rc_windows(fwd, self.l)
+            mx.eval(x)
+            x = np.asarray(x)
+        codes = np.ascontiguousarray(to_codes(x), dtype=np.uint8)
+        lens_arr = np.empty(0, dtype=np.int64) if lens is None else lens
+        fwd, rc = _pack_both_cpu(codes, self.l, lens_arr, lens is not None)
+        if dev == "mlx":
+            import mlx.core as mx
+
+            return mx.array(fwd), mx.array(rc)
+        return fwd, rc
 
     # -- raw kernel from packed windows ------------------------------------
 

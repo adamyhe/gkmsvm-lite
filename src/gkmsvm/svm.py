@@ -645,16 +645,14 @@ class GkmSVM(DeviceModel):
             ):
                 self._lmer_table = False
                 return None
-            # The cached packed SVs (the self-kernels below pack them anyway;
-            # packing again was most of the build: 215 of 292 ms at l=11)
-            fwd, rc = self._sv_packed()
+            # The cached packed SVs (only forward needed: RC is folded in V)
+            fwd, _ = self._sv_packed()
             fwd = to_cpu(fwd)
-            rc = None if rc is None else to_cpu(rc)
             coef = to_cpu(self.coefficients).astype(np.float64)
             if kernel.normalize:
                 diag = to_cpu(self._sv_diag()).astype(np.float64)
                 coef = coef / np.sqrt(np.clip(diag, 1e-10, None))
-            table = build_lmer_table(kernel, fwd, rc, coef)
+            table = build_lmer_table(kernel, fwd, None, coef, rc_from_fwd=True)
             self._lmer_table = False if table is None else table
         return None if self._lmer_table is False else self._lmer_table
 

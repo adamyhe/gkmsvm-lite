@@ -9,11 +9,15 @@ sequence (_slot_weights).
 
 from __future__ import annotations
 
+from functools import cache
+
 import numpy as np
+from numba import njit, prange
 
 from gkmsvm.backend import float_dtype, get_array_module, is_mlx, to_cpu
 from gkmsvm.inputs import _per_position, _progress, _rows, _short_rows, as_batch
 from gkmsvm.kernels.packed import PAD_WINDOW, device_of
+from gkmsvm.kernels.primitives import _counts, row_stride
 from gkmsvm.kernels.rbf import RbfKernel
 from gkmsvm.svm import GkmSVM, _normalized_dot
 
@@ -90,6 +94,7 @@ def _ism_packed(model, x, lengths=None):
     rows = _BLOCK_BYTES // (8 * L * base.l * 4)
     if table is not None:
         fn = _ism_table
+        rows = _BLOCK_BYTES // max(1, 32 * L)
     elif model._sv_index() is not None:
         fn = _ism_index
         rows = min(rows, model._MAX_SCORE_BYTES // (8 * S))
@@ -114,33 +119,338 @@ def _ism_packed(model, x, lengths=None):
 _BLOCK_BYTES = 256 * 2**20
 
 
+@njit(parallel=True, cache=True)
+def _ism_table_cpu(bx, table, w, weighted, diag_ref, mut_diag, normalize, l, L):
+    """Fused ISM from the l-mer table directly into [B, 4, L] float64.
+
+    Computes mutated windows in registers from bx without allocating [4, L, B, l]
+    window or table arrays, caches per-window weighted table lookups once per
+    sequence, and skips the reference base v == a.
+    """
+    B, W = bx.shape
+    counts = _counts(bx)
+    out = np.zeros((B, 4, L), dtype=np.float64)
+    for b in prange(B):
+        n = counts[b]
+        if n <= 0:
+            continue
+        w_row = min(np.int64(b), w.shape[0] - 1) if weighted else np.int64(0)
+        ref_win = np.empty(n, dtype=np.float64)
+        ref_raw = 0.0
+        for i in range(n):
+            wi = float(w[w_row, i]) if weighted else 1.0
+            val = wi * table[bx[b, i]]
+            ref_win[i] = val
+            ref_raw += val
+        if normalize:
+            dref = diag_ref[b]
+            inv_ref = 1.0 / np.sqrt(dref if dref > 1e-10 else 1e-10)
+            ref_norm = ref_raw * inv_ref
+        else:
+            dref = 0.0
+            ref_norm = 0.0
+        for p in range(L):
+            a_s = p - l + 1
+            if a_s < 0:
+                a_s = 0
+            a_e = p + 1
+            if a_e > n:
+                a_e = n
+            if a_s >= a_e:
+                continue
+            d0 = 0.0
+            d1 = 0.0
+            d2 = 0.0
+            d3 = 0.0
+            for i in range(a_s, a_e):
+                u = bx[b, i]
+                sh = np.uint32(2 * (p - i))
+                a = (u >> sh) & np.uint32(3)
+                cl = u & ~(np.uint32(3) << sh)
+                wi = float(w[w_row, i]) if weighted else 1.0
+                t_old = ref_win[i]
+                if a != np.uint32(0):
+                    d0 += wi * table[cl] - t_old
+                if a != np.uint32(1):
+                    d1 += wi * table[cl | (np.uint32(1) << sh)] - t_old
+                if a != np.uint32(2):
+                    d2 += wi * table[cl | (np.uint32(2) << sh)] - t_old
+                if a != np.uint32(3):
+                    d3 += wi * table[cl | (np.uint32(3) << sh)] - t_old
+            if normalize:
+                for v in range(4):
+                    dv = d0 if v == 0 else (d1 if v == 1 else (d2 if v == 2 else d3))
+                    dm = mut_diag[v, p, b]
+                    if dv == 0.0 and dm == dref:
+                        out[b, v, p] = 0.0
+                    else:
+                        out[b, v, p] = (ref_raw + dv) / np.sqrt(
+                            dm if dm > 1e-10 else 1e-10
+                        ) - ref_norm
+            else:
+                out[b, 0, p] = d0
+                out[b, 1, p] = d1
+                out[b, 2, p] = d2
+                out[b, 3, p] = d3
+    return out
+
+
+_ISM_TABLE_CUDA = r"""
+#define PAD_WINDOW 0xFFFFFFFFu
+
+extern "C" __global__ void ism_table_cuda(
+    const unsigned int* __restrict__ bx, const double* __restrict__ table,
+    const unsigned char* __restrict__ w, int w_stride, int weighted,
+    const double* __restrict__ ref_raw, const double* __restrict__ diag_ref,
+    const double* __restrict__ mut_diag, int normalize,
+    double* __restrict__ out, int B, int W, int l, int L)
+{
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)B * L;
+    if (idx >= total) return;
+    int b = (int)(idx / L), p = (int)(idx - (long long)b * L);
+    const unsigned int* row = bx + (long long)b * W;
+    const unsigned char* wb = w + (long long)b * w_stride;
+    int a_s = max(0, p - l + 1), a_e = min(p + 1, W);
+    double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+    for (int i = a_s; i < a_e; i++) {
+        unsigned int u = row[i];
+        if (u == PAD_WINDOW) break;
+        int sh = 2 * (p - i);
+        unsigned int a = (u >> sh) & 3u;
+        unsigned int cl = u & ~(3u << sh);
+        double wi = weighted ? (double)wb[i] : 1.0;
+        double t_old = wi * table[u];
+        if (a != 0u) d0 += wi * table[cl] - t_old;
+        if (a != 1u) d1 += wi * table[cl | (1u << sh)] - t_old;
+        if (a != 2u) d2 += wi * table[cl | (2u << sh)] - t_old;
+        if (a != 3u) d3 += wi * table[cl | (3u << sh)] - t_old;
+    }
+    long long base_out = (long long)b * 4 * L + p;
+    if (!normalize) {
+        out[base_out] = d0;
+        out[base_out + L] = d1;
+        out[base_out + 2 * L] = d2;
+        out[base_out + 3 * L] = d3;
+    } else {
+        double rr = ref_raw[b];
+        double dref = diag_ref[b];
+        double ref_norm = rr / sqrt(dref > 1e-10 ? dref : 1e-10);
+        long long LB = (long long)L * B;
+        long long pb = (long long)p * B + b;
+        double ds[4] = {d0, d1, d2, d3};
+        for (int v = 0; v < 4; v++) {
+            double dm = mut_diag[v * LB + pb];
+            out[base_out + (long long)v * L] =
+                (ds[v] == 0.0 && dm == dref)
+                    ? 0.0
+                    : (rr + ds[v]) / sqrt(dm > 1e-10 ? dm : 1e-10) - ref_norm;
+        }
+    }
+}
+"""
+
+_ISM_TABLE_METAL = """
+    uint idx = thread_position_in_grid.x;
+    int B = params[0], W = params[1], l = params[2], L = params[3];
+    int weighted = params[4], w_stride = params[5], normalize = params[6];
+    long total = (long)B * L;
+    if ((long)idx >= total) return;
+    int b = (int)((long)idx / L), p = (int)((long)idx - (long)b * L);
+    const device uint* row = bx + (long)b * W;
+    const device uchar* wb = w + (long)b * w_stride;
+    int a_s = max(0, p - l + 1), a_e = min(p + 1, W);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (int i = a_s; i < a_e; i++) {
+        uint u = row[i];
+        if (u == 0xFFFFFFFFu) break;
+        int sh = 2 * (p - i);
+        uint a = (u >> sh) & 3u;
+        uint cl = u & ~(3u << sh);
+        float wi = weighted ? (float)wb[i] : 1.0f;
+        float t_old = wi * table[u];
+        if (a != 0u) d0 += wi * table[cl] - t_old;
+        if (a != 1u) d1 += wi * table[cl | (1u << sh)] - t_old;
+        if (a != 2u) d2 += wi * table[cl | (2u << sh)] - t_old;
+        if (a != 3u) d3 += wi * table[cl | (3u << sh)] - t_old;
+    }
+    long base_out = (long)b * 4 * L + p;
+    if (!normalize) {
+        out[base_out] = d0;
+        out[base_out + L] = d1;
+        out[base_out + 2 * L] = d2;
+        out[base_out + 3 * L] = d3;
+    } else {
+        float rr = ref_raw[b];
+        float dref = diag_ref[b];
+        float ref_norm = rr / sqrt(max(dref, 1e-10f));
+        long LB = (long)L * B;
+        long pb = (long)p * B + b;
+        float ds[4] = {d0, d1, d2, d3};
+        for (int v = 0; v < 4; v++) {
+            float dm = mut_diag[(long)v * LB + pb];
+            out[base_out + (long)v * L] =
+                (ds[v] == 0.0f && dm == dref)
+                    ? 0.0f
+                    : (rr + ds[v]) / sqrt(max(dm, 1e-10f)) - ref_norm;
+        }
+    }
+"""
+
+
+@cache
+def _cuda_ism_table():
+    import cupy as cp
+
+    return cp.RawKernel(_ISM_TABLE_CUDA, "ism_table_cuda")
+
+
+@cache
+def _metal_ism_table():
+    import mlx.core as mx
+
+    return mx.fast.metal_kernel(
+        name="gkm_ism_table",
+        input_names=["bx", "table", "w", "ref_raw", "diag_ref", "mut_diag", "params"],
+        output_names=["out"],
+        source=_ISM_TABLE_METAL,
+    )
+
+
 def _ism_table(model, x, table, lengths=None):
     """f(mutant) - f(x) from the l-mer table: [B, 4, L]."""
     xp = get_array_module(x)
     base = model.kernel
+    B, L = x.shape[0], x.shape[-1]
+    l = base.base.l
     bx, bx_rc = base.pack_both(x, lengths)
-    old, new, diag_ref, mut_diag = _mutants(base, x, bx, bx_rc)
-    dev = (lambda a: a) if xp is np else xp.asarray
-    # Padding (identical in old and new) reads entry 0, which cancels in new - old
-    old = dev(np.where(old == PAD_WINDOW, 0, old))
-    new = dev(np.where(new == PAD_WINDOW, 0, new))
-    L = x.shape[-1]
-    slot_wt = _slot_weights(base.base, L, lengths)
-    ref = model._table_raw(bx, table)  # [B]
-    if slot_wt is None:
-        k_new = ref + (
-            table[new].sum(axis=3) - table[old].sum(axis=2)[None]
-        )  # [4, L, B]
-    else:
-        slot_wt = dev(slot_wt.astype(np.float32 if is_mlx(x) else np.float64))
-        k_new = ref + (
-            (table[new] * slot_wt).sum(axis=3)
-            - (table[old] * slot_wt).sum(axis=2)[None]
-        )
+    W = bx.shape[1]
+    if B == 0 or W <= 0:
+        return xp.zeros((B, 4, L), dtype=float_dtype(x))
     if base.normalize:
-        k_new = k_new / xp.sqrt(xp.clip(mut_diag.astype(ref.dtype), 1e-10, None))
-        ref = ref / xp.sqrt(xp.clip(diag_ref.astype(ref.dtype), 1e-10, None))
-    return (k_new - ref).transpose(2, 0, 1)
+        diag_ref = base.raw_diag_packed(bx, bx_rc)
+        mut_diag = base.raw_diag_mutants(bx, bx_rc, None, None, diag_ref, L=L)
+    else:
+        diag_ref = None
+        mut_diag = None
+    w = base.base.row_weights(bx)
+    weighted = w is not None
+    dev = device_of(bx)
+    if dev == "cpu":
+        w_arr = (
+            np.ascontiguousarray(w, dtype=np.uint8)
+            if weighted
+            else np.empty((1, 0), dtype=np.uint8)
+        )
+        dr = (
+            np.ascontiguousarray(diag_ref, dtype=np.float64)
+            if base.normalize
+            else np.empty(1, dtype=np.float64)
+        )
+        md = (
+            np.ascontiguousarray(mut_diag, dtype=np.float64)
+            if base.normalize
+            else np.empty((1, 1, 1), dtype=np.float64)
+        )
+        return _ism_table_cpu(
+            np.ascontiguousarray(bx, dtype=np.uint32),
+            np.ascontiguousarray(table, dtype=np.float64),
+            w_arr,
+            weighted,
+            dr,
+            md,
+            bool(base.normalize),
+            l,
+            L,
+        )
+    ref_raw = (
+        model._table_raw(bx, table)
+        if base.normalize
+        else xp.zeros(1, dtype=table.dtype)
+    )
+    w_stride = 0 if not weighted else row_stride(w, W)
+    if dev == "cuda":
+        import cupy as cp
+
+        bx_d = cp.ascontiguousarray(bx, dtype=cp.uint32)
+        w_d = (
+            cp.ascontiguousarray(cp.asarray(w, dtype=cp.uint8))
+            if weighted
+            else cp.empty(1, dtype=cp.uint8)
+        )
+        dr_d = (
+            cp.ascontiguousarray(diag_ref, dtype=cp.float64)
+            if base.normalize
+            else cp.empty(1, dtype=cp.float64)
+        )
+        md_d = (
+            cp.ascontiguousarray(mut_diag, dtype=cp.float64)
+            if base.normalize
+            else cp.empty(1, dtype=cp.float64)
+        )
+        out = cp.empty(B * 4 * L, dtype=cp.float64)
+        block = 256
+        grid = (B * L + block - 1) // block
+        _cuda_ism_table()(
+            (grid,),
+            (block,),
+            (
+                bx_d,
+                cp.ascontiguousarray(table, dtype=cp.float64),
+                w_d,
+                np.int32(w_stride),
+                np.int32(1 if weighted else 0),
+                cp.ascontiguousarray(ref_raw, dtype=cp.float64),
+                dr_d,
+                md_d,
+                np.int32(1 if base.normalize else 0),
+                out,
+                np.int32(B),
+                np.int32(W),
+                np.int32(l),
+                np.int32(L),
+            ),
+        )
+        return out.reshape(B, 4, L)
+    import mlx.core as mx
+
+    w_mx = (
+        mx.array(np.ascontiguousarray(w, dtype=np.uint8).ravel())
+        if weighted
+        else mx.zeros((1,), dtype=mx.uint8)
+    )
+    dr_mx = (
+        mx.array(diag_ref).astype(mx.float32)
+        if base.normalize
+        else mx.zeros((1,), dtype=mx.float32)
+    )
+    md_mx = (
+        mx.array(mut_diag).astype(mx.float32)
+        if base.normalize
+        else mx.zeros((1,), dtype=mx.float32)
+    )
+    params = mx.array(
+        [B, W, l, L, int(weighted), w_stride, int(base.normalize)], dtype=mx.int32
+    )
+    block = min(B * L, 256)
+    grid = ((B * L + block - 1) // block) * block
+    out = _metal_ism_table()(
+        inputs=[
+            bx.astype(mx.uint32),
+            table.astype(mx.float32),
+            w_mx,
+            ref_raw.astype(mx.float32),
+            dr_mx,
+            md_mx,
+            params,
+        ],
+        template=[],
+        grid=(grid, 1, 1),
+        threadgroup=(block, 1, 1),
+        output_shapes=[(B * 4 * L,)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out.reshape(B, 4, L)
 
 
 def _ism_index(model, x, _table=None, lengths=None):
@@ -284,12 +594,8 @@ def _mutants(base, x, bx, bx_rc):
     old, new = _packed_mutations(to_cpu(bx), L, W, l)
     if not base.normalize:
         return old, new, None, None
-    new_rc = None
-    if bx_rc is not None:
-        # In the reverse complement the substitution sits at L-1-p, as base 3-v
-        new_rc = _packed_mutations(to_cpu(bx_rc), L, W, l)[1][::-1, ::-1]
     diag = base.raw_diag_packed(bx, bx_rc)
-    return old, new, diag, base.raw_diag_mutants(bx, bx_rc, new, new_rc, diag)
+    return old, new, diag, base.raw_diag_mutants(bx, bx_rc, new, None, diag, L=L)
 
 
 def _slot_weights(base, L, lengths=None):
@@ -314,6 +620,34 @@ def _slot_weights(base, L, lengths=None):
     return out
 
 
+@njit(parallel=True, cache=True)
+def _packed_mutations_cpu(bx, L, W, l):
+    B = bx.shape[0]
+    old = np.full((L, B, l), PAD_WINDOW, dtype=np.uint32)
+    new = np.full((4, L, B, l), PAD_WINDOW, dtype=np.uint32)
+    for item in prange(L * B):
+        p = item // B
+        b = item - p * B
+        a_s = p - l + 1
+        if a_s < 0:
+            a_s = 0
+        a_e = p + 1
+        if a_e > W:
+            a_e = W
+        for i in range(a_s, a_e):
+            slot = i - a_s
+            u = bx[b, i]
+            old[p, b, slot] = u
+            if u != PAD_WINDOW:
+                sh = np.uint32(2 * (p - i))
+                cl = u & ~(np.uint32(3) << sh)
+                new[0, p, b, slot] = cl
+                new[1, p, b, slot] = cl | (np.uint32(1) << sh)
+                new[2, p, b, slot] = cl | (np.uint32(2) << sh)
+                new[3, p, b, slot] = cl | (np.uint32(3) << sh)
+    return old, new
+
+
 def _packed_mutations(bx, L, W, l):
     """Packed windows covering each position, before and after each substitution.
 
@@ -322,18 +656,4 @@ def _packed_mutations(bx, L, W, l):
     PAD_WINDOW (identical in old and new, so padding cancels in new - old;
     PAD past a shorter sequence's windows stays PAD).
     """
-    B = bx.shape[0]
-    old = np.full((L, B, l), PAD_WINDOW, dtype=np.uint32)
-    new = np.full((4, L, B, l), PAD_WINDOW, dtype=np.uint32)
-    for p in range(L):
-        a_s, a_e = max(0, p - l + 1), min(p + 1, W)
-        win = bx[:, a_s:a_e]
-        old[p, :, : a_e - a_s] = win
-        shift = (2 * (p - np.arange(a_s, a_e))).astype(np.uint32)
-        cleared = win & ~(np.uint32(3) << shift)
-        pad = win == PAD_WINDOW
-        for v in range(4):
-            new[v, p, :, : a_e - a_s] = np.where(
-                pad, PAD_WINDOW, cleared | (np.uint32(v) << shift)
-            )
-    return old, new
+    return _packed_mutations_cpu(np.ascontiguousarray(bx, dtype=np.uint32), L, W, l)

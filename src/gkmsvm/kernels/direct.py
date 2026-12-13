@@ -11,10 +11,10 @@ import numpy as np
 from numba import njit, prange
 
 from gkmsvm.kernels.direct_gpu import (
-    _fused_cross_diagonal_packed_gpu,
     _fused_pairwise_packed_gpu,
     _fused_pairwise_packed_mlx,
     _mutant_diag_device,
+    _self_diag_device,
 )
 from gkmsvm.kernels.packed import PackedGkmKernel, device_of
 from gkmsvm.kernels.primitives import _counts, _packed_mismatches, _rc_window, _spans
@@ -107,8 +107,8 @@ def _block_sum(a, c, symmetric, table):
 
 
 @njit(parallel=True, cache=True, fastmath=True)
-def _self_diagonal_packed_numba(bx, by, table, l):
-    """K_raw(x, x) [B] from packed windows; by is bx, or bx followed by its RC windows.
+def _self_diagonal_packed_numba(bx, bx_rc, table, l):
+    """K_raw(x, x) [B] from packed forward windows and optional RC windows.
 
     Both blocks are symmetric, so each unordered pair is visited once: the
     forward block as (i, j), the RC block as (i, W-1-j), since its column j is
@@ -117,7 +117,7 @@ def _self_diagonal_packed_numba(bx, by, table, l):
     its first n windows, and its RC block reversed, whose pads come last too.
     """
     B, W = bx.shape
-    has_rc = by.shape[1] > W
+    has_rc = bx_rc.shape[1] > 0
     counts = _counts(bx)
     result = np.empty(B, dtype=np.float64)
     for b in prange(B):
@@ -126,78 +126,273 @@ def _self_diagonal_packed_numba(bx, by, table, l):
         acc = _block_sum(fwd, fwd, True, table)
         if has_rc:
             # RC windows in forward order: rev[k] = rc(fwd[k]) when paired
-            rev = by[b, W:][::-1][:n].copy()
+            rev = np.empty(n, dtype=np.uint32)
             paired = True
             for k in range(n):
-                if rev[k] != _rc_window(fwd[k], l):
+                rk = bx_rc[b, W - 1 - k]
+                rev[k] = rk
+                if paired and rk != _rc_window(fwd[k], l):
                     paired = False
-                    break
             acc += _block_sum(fwd, rev, paired, table)
         result[b] = acc
     return result
 
 
 @njit(inline="always")
-def _block_delta(f, nf, a_s, a_e, c, nc, c_s, c_e, table):
-    """sum over i, j of g(f'_i, c'_j) - g(f_i, c_j), where f' is f with windows
-    a_s..a_e replaced by nf and c' is c with windows c_s..c_e replaced by nc."""
-    d = 0.0
-    for i in range(a_s, a_e):  # changed rows, every column
-        u, u_new = f[i], nf[i - a_s]
-        for j in range(c.shape[0]):
-            cj = c[j]
-            cj_new = nc[j - c_s] if c_s <= j < c_e else cj
-            d += _g(u_new, cj_new, table) - _g(u, cj, table)
-    for i in range(f.shape[0]):  # unchanged rows, changed columns
-        if a_s <= i < a_e:
-            continue
-        u = f[i]
-        for j in range(c_s, c_e):
-            d += _g(u, nc[j - c_s], table) - _g(u, c[j], table)
-    return d
+def _one_side_delta(u, shift, a, c, a_s, a_e, d_up, d_dn):
+    """Single-popcount delta over j outside [a_s, a_e) when u changes at shift
+    from base a to any base v != a. Returns (d_all, d0, d1, d2, d3)."""
+    d_all = 0.0
+    d0 = 0.0
+    d1 = 0.0
+    d2 = 0.0
+    d3 = 0.0
+    n = c.shape[0]
+    for j in range(a_s):
+        cj = c[j]
+        m = _packed_mismatches(u, cj)
+        base = (cj >> shift) & np.uint32(3)
+        if base == a:
+            d_all += d_up[m]
+        elif base == np.uint32(0):
+            d0 += d_dn[m]
+        elif base == np.uint32(1):
+            d1 += d_dn[m]
+        elif base == np.uint32(2):
+            d2 += d_dn[m]
+        else:
+            d3 += d_dn[m]
+    for j in range(a_e, n):
+        cj = c[j]
+        m = _packed_mismatches(u, cj)
+        base = (cj >> shift) & np.uint32(3)
+        if base == a:
+            d_all += d_up[m]
+        elif base == np.uint32(0):
+            d0 += d_dn[m]
+        elif base == np.uint32(1):
+            d1 += d_dn[m]
+        elif base == np.uint32(2):
+            d2 += d_dn[m]
+        else:
+            d3 += d_dn[m]
+    return d_all, d0, d1, d2, d3
+
+
+@njit(inline="always")
+def _one_side_delta_rev(u, shift, a, rc_row, W, n, a_s, a_e, d_up, d_dn):
+    """Same as _one_side_delta against r[k] = rc_row[W - 1 - k] for k outside [a_s, a_e)."""
+    d_all = 0.0
+    d0 = 0.0
+    d1 = 0.0
+    d2 = 0.0
+    d3 = 0.0
+    for k in range(a_s):
+        rk = rc_row[W - 1 - k]
+        m = _packed_mismatches(u, rk)
+        base = (rk >> shift) & np.uint32(3)
+        if base == a:
+            d_all += d_up[m]
+        elif base == np.uint32(0):
+            d0 += d_dn[m]
+        elif base == np.uint32(1):
+            d1 += d_dn[m]
+        elif base == np.uint32(2):
+            d2 += d_dn[m]
+        else:
+            d3 += d_dn[m]
+    for k in range(a_e, n):
+        rk = rc_row[W - 1 - k]
+        m = _packed_mismatches(u, rk)
+        base = (rk >> shift) & np.uint32(3)
+        if base == a:
+            d_all += d_up[m]
+        elif base == np.uint32(0):
+            d0 += d_dn[m]
+        elif base == np.uint32(1):
+            d1 += d_dn[m]
+        elif base == np.uint32(2):
+            d2 += d_dn[m]
+        else:
+            d3 += d_dn[m]
+    return d_all, d0, d1, d2, d3
 
 
 @njit(parallel=True, cache=True, fastmath=True)
-def _mutant_diag_numba(fwd, rc, new, new_rc, diag, table, l):
-    """K_raw(mutant, mutant) [4, L, B]: the reference's plus the pairs touching a
-    changed window (see PackedGkmKernel.raw_diag_mutants; rc has 0 columns
-    without RC). A padded row is its first n windows (its RC row's last n);
-    a position past them changes nothing."""
+def _mutant_diag_numba(fwd, rc, diag, table, l, L):
+    """K_raw(mutant, mutant) [4, L, B] via symmetry and single-popcount deltas.
+
+    For unchanged partner windows, changing base a at slot s to v != a shifts
+    the mismatch count by +1 when the partner matched a and by -1 only when v
+    equals the partner's base, so all 3 mutant bases share one popcount per
+    unordered pair. Paired rows (no N bases) exploit symmetry on the RC block
+    too; unpaired rows evaluate both RC off-blocks explicitly.
+    """
     B, W = fwd.shape
-    L = new.shape[1]
     has_rc = rc.shape[1] > 0
     counts = _counts(fwd)
-    out = np.empty((4, L, B))
+    paired = np.ones(B, dtype=np.bool_)
+    if has_rc:
+        for b in prange(B):
+            n = counts[b]
+            ok = True
+            for k in range(n):
+                if rc[b, W - 1 - k] != _rc_window(fwd[b, k], l):
+                    ok = False
+                    break
+            paired[b] = ok
+    d_up = np.zeros(l + 1, dtype=np.float64)
+    d_dn = np.zeros(l + 1, dtype=np.float64)
+    for m in range(l):
+        d_up[m] = table[m + 1] - table[m]
+    for m in range(1, l + 1):
+        d_dn[m] = table[m - 1] - table[m]
+    out = np.empty((4, L, B), dtype=np.float64)
     for item in prange(L * B):
         p, b = item // B, item % B
         n = counts[b]
         a_s, a_e = max(0, p - l + 1), min(p + 1, n)
         if a_s >= a_e:
-            for v in range(4):
-                out[v, p, b] = diag[b]
+            db = diag[b]
+            out[0, p, b] = db
+            out[1, p, b] = db
+            out[2, p, b] = db
+            out[3, p, b] = db
             continue
         f = fwd[b, :n]
-        # RC windows r_s..r_e change; the row's own are W-n.. (new_rc from r_s)
-        q = L - 1 - p
-        r_s, r_e = max(0, q - l + 1), min(q + 1, W)
-        o = W - n
-        c_s = max(r_s, o)
-        for v in range(4):
-            nf = new[v, p, b]
-            d = _block_delta(f, nf, a_s, a_e, f, nf, a_s, a_e, table)
-            if has_rc:
-                d += _block_delta(
-                    f,
-                    nf,
-                    a_s,
-                    a_e,
-                    rc[b, o:],
-                    new_rc[v, p, b, c_s - r_s :],
-                    c_s - o,
-                    r_e - o,
-                    table,
+        t0 = 0.0
+        t1 = 0.0
+        t2 = 0.0
+        t3 = 0.0
+        # Forward block: 2 * (I x ~I) + 2 * upper_strict(I x I)
+        for i in range(a_s, a_e):
+            u = f[i]
+            sh_i = np.uint32(2 * (p - i))
+            a = (u >> sh_i) & np.uint32(3)
+            da, d0, d1, d2, d3 = _one_side_delta(u, sh_i, a, f, a_s, a_e, d_up, d_dn)
+            if a != np.uint32(0):
+                t0 += 2.0 * (da + d0)
+            if a != np.uint32(1):
+                t1 += 2.0 * (da + d1)
+            if a != np.uint32(2):
+                t2 += 2.0 * (da + d2)
+            if a != np.uint32(3):
+                t3 += 2.0 * (da + d3)
+            cl_i = u & ~(np.uint32(3) << sh_i)
+            for j in range(i + 1, a_e):
+                uj = f[j]
+                sh_j = np.uint32(2 * (p - j))
+                cl_j = uj & ~(np.uint32(3) << sh_j)
+                old_val = table[_packed_mismatches(u, uj)]
+                t0 += 2.0 * (
+                    table[_packed_mismatches(cl_i, cl_j)] - old_val
                 )
-            out[v, p, b] = diag[b] + d
+                t1 += 2.0 * (
+                    table[
+                        _packed_mismatches(
+                            cl_i | (np.uint32(1) << sh_i), cl_j | (np.uint32(1) << sh_j)
+                        )
+                    ]
+                    - old_val
+                )
+                t2 += 2.0 * (
+                    table[
+                        _packed_mismatches(
+                            cl_i | (np.uint32(2) << sh_i), cl_j | (np.uint32(2) << sh_j)
+                        )
+                    ]
+                    - old_val
+                )
+                t3 += 2.0 * (
+                    table[
+                        _packed_mismatches(
+                            cl_i | (np.uint32(3) << sh_i), cl_j | (np.uint32(3) << sh_j)
+                        )
+                    ]
+                    - old_val
+                )
+        if has_rc:
+            rc_row = rc[b]
+            is_paired = paired[b]
+            rc_mul = 2.0 if is_paired else 1.0
+            for i in range(a_s, a_e):
+                u = f[i]
+                sh_i = np.uint32(2 * (p - i))
+                a = (u >> sh_i) & np.uint32(3)
+                da, d0, d1, d2, d3 = _one_side_delta_rev(
+                    u, sh_i, a, rc_row, W, n, a_s, a_e, d_up, d_dn
+                )
+                if a != np.uint32(0):
+                    t0 += rc_mul * (da + d0)
+                if a != np.uint32(1):
+                    t1 += rc_mul * (da + d1)
+                if a != np.uint32(2):
+                    t2 += rc_mul * (da + d2)
+                if a != np.uint32(3):
+                    t3 += rc_mul * (da + d3)
+                cl_i = u & ~(np.uint32(3) << sh_i)
+                k_start = i if is_paired else a_s
+                for k in range(k_start, a_e):
+                    rk = rc_row[W - 1 - k]
+                    sh_k = np.uint32(2 * (l - 1 - (p - k)))
+                    cl_k = rk & ~(np.uint32(3) << sh_k)
+                    old_val = table[_packed_mismatches(u, rk)]
+                    mul = 2.0 if (is_paired and k > i) else 1.0
+                    t0 += mul * (
+                        table[
+                            _packed_mismatches(
+                                cl_i, cl_k | (np.uint32(3) << sh_k)
+                            )
+                        ]
+                        - old_val
+                    )
+                    t1 += mul * (
+                        table[
+                            _packed_mismatches(
+                                cl_i | (np.uint32(1) << sh_i),
+                                cl_k | (np.uint32(2) << sh_k),
+                            )
+                        ]
+                        - old_val
+                    )
+                    t2 += mul * (
+                        table[
+                            _packed_mismatches(
+                                cl_i | (np.uint32(2) << sh_i),
+                                cl_k | (np.uint32(1) << sh_k),
+                            )
+                        ]
+                        - old_val
+                    )
+                    t3 += mul * (
+                        table[
+                            _packed_mismatches(
+                                cl_i | (np.uint32(3) << sh_i), cl_k
+                            )
+                        ]
+                        - old_val
+                    )
+            if not is_paired:
+                for k in range(a_s, a_e):
+                    rk = rc_row[W - 1 - k]
+                    sh_k = np.uint32(2 * (l - 1 - (p - k)))
+                    ar = (rk >> sh_k) & np.uint32(3)
+                    da, d0, d1, d2, d3 = _one_side_delta(
+                        rk, sh_k, ar, f, a_s, a_e, d_up, d_dn
+                    )
+                    if ar != np.uint32(3):
+                        t0 += da + d3
+                    if ar != np.uint32(2):
+                        t1 += da + d2
+                    if ar != np.uint32(1):
+                        t2 += da + d1
+                    if ar != np.uint32(0):
+                        t3 += da + d0
+        db = diag[b]
+        out[0, p, b] = db + t0
+        out[1, p, b] = db + t1
+        out[2, p, b] = db + t2
+        out[3, p, b] = db + t3
     return out
 
 
@@ -262,13 +457,15 @@ class DirectGkmKernel(PackedGkmKernel):
             return _fused_pairwise_packed_gpu(bx, by, *args)
         return _fused_pairwise_packed_mlx(bx, by, *args)
 
-    def raw_diag_mutants(self, bx, bx_rc, new, new_rc, diag):
+    def raw_diag_mutants(self, bx, bx_rc, new, new_rc, diag, *, L=None):
         """See PackedGkmKernel.raw_diag_mutants; only pairs touching a changed
-        window are visited (about 4 l W per mutant instead of W^2)."""
+        window are visited, with symmetry and single-popcount deltas."""
+        if L is None:
+            L = new.shape[1] if new is not None else bx.shape[1] + self.l - 1
         w = self.row_weights(bx)
         if device_of(bx) != "cpu":
             return _mutant_diag_device(
-                bx, bx_rc, new, new_rc, diag, w, self._mismatch_table, self.l
+                bx, bx_rc, diag, w, self._mismatch_table, self.l, L
             )
         B = bx.shape[0]
         rc = (
@@ -276,31 +473,31 @@ class DirectGkmKernel(PackedGkmKernel):
             if bx_rc is None
             else np.ascontiguousarray(bx_rc)
         )
-        new_rc = np.zeros((4, 1, 1, 1), np.uint32) if new_rc is None else new_rc
         args = (
             np.ascontiguousarray(bx),
             rc,
-            np.ascontiguousarray(new),
-            np.ascontiguousarray(new_rc),
             np.asarray(diag, dtype=np.float64),
         )
-        return self._mutant_diag_cpu(args, w)
+        return self._mutant_diag_cpu(args, w, L)
 
-    def _mutant_diag_cpu(self, args, w):
-        """raw_diag_mutants on CPU: args (bx, bx_rc, new, new_rc, diag); w the
-        rows' window weights (None here)."""
-        return _mutant_diag_numba(*args, self._mismatch_table, self.l)
+    def _mutant_diag_cpu(self, args, w, L):
+        """raw_diag_mutants on CPU: args (bx, bx_rc, diag); w the rows' window
+        weights (None here)."""
+        return _mutant_diag_numba(*args, self._mismatch_table, self.l, L)
 
-    def _brute_cross_diag(self, bx, by, dev):
-        args = (self._mismatch_table, self.l, self._min_matches)
-        if dev == "cpu":
-            return _self_diagonal_packed_numba(
-                np.ascontiguousarray(bx), np.ascontiguousarray(by), *args[:2]
-            )
-        if dev == "cuda":
-            import cupy as cp
+    def raw_diag_packed(self, bx, bx_rc=None):
+        """K_raw(x, x) [B]: each row's windows against themselves (and its RC)."""
+        dev = device_of(bx)
+        w = self.row_weights(bx)
+        if dev != "cpu":
+            return _self_diag_device(bx, bx_rc, w, self._mismatch_table, self.l)
+        fwd = np.ascontiguousarray(bx)
+        rc = (
+            np.empty((fwd.shape[0], 0), dtype=np.uint32)
+            if bx_rc is None
+            else np.ascontiguousarray(bx_rc)
+        )
+        return self._self_diag_cpu(fwd, rc, w)
 
-            return _fused_cross_diagonal_packed_gpu(
-                cp.ascontiguousarray(bx), cp.ascontiguousarray(by), *args
-            )
-        return _fused_pairwise_packed_mlx(bx, by, *args, diag=True)
+    def _self_diag_cpu(self, fwd, rc, w):
+        return _self_diagonal_packed_numba(fwd, rc, self._mismatch_table, self.l)

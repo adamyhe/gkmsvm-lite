@@ -20,15 +20,17 @@ lookups return many hits (see applies()), with l <= MAX_L.
 
 from __future__ import annotations
 
+from functools import cache
 from itertools import combinations, product
 
 import numpy as np
 
 from gkmsvm.backend import to_cpu
 from gkmsvm.kernels.lmer_index_cpu import (
+    _build_csr_counts,
+    _build_csr_fill,
     _combine_metal_counts_cpu,
     _combine_metal_counts_w_cpu,
-    _counting_sort,
     _query_cpu,
     _query_impact_cpu,
     _query_mutants_cpu,
@@ -69,17 +71,11 @@ def neighbor_count(l: int, dmax: int) -> int:
     return sum(comb(l, m) * 3**m for m in range(dmax + 1))
 
 
-def neighbor_masks(l: int, table: np.ndarray, dmax: int):
-    """XOR masks for every l-mer within dmax mismatches, and their mismatch counts.
-
-    Sorted by mask, so a window's neighbors u ^ mask share high bits in runs and
-    their offsets lookups stay near each other (1.5x faster queries at 25,774
-    neighbors and 72k SVs).
-    """
+@cache
+def _neighbor_masks_cached(l: int, active_levels: tuple[int, ...]):
+    """Cached XOR masks and mismatch counts for active mismatch levels."""
     masks, levels = [], []
-    for m in range(dmax + 1):
-        if table[m] == 0:
-            continue
+    for m in active_levels:
         for pos in combinations(range(l), m):
             for deltas in product((1, 2, 3), repeat=m):
                 x = 0
@@ -87,9 +83,25 @@ def neighbor_masks(l: int, table: np.ndarray, dmax: int):
                     x |= dlt << (2 * p)
                 masks.append(x)
                 levels.append(m)
-    masks, levels = np.array(masks, dtype=np.uint32), np.array(levels, dtype=np.int32)
-    order = np.argsort(masks, kind="stable")
-    return masks[order], levels[order]
+    masks_arr = np.array(masks, dtype=np.uint32)
+    levels_arr = np.array(levels, dtype=np.int32)
+    order = np.argsort(masks_arr, kind="stable")
+    masks_arr = np.ascontiguousarray(masks_arr[order])
+    levels_arr = np.ascontiguousarray(levels_arr[order])
+    masks_arr.setflags(write=False)
+    levels_arr.setflags(write=False)
+    return masks_arr, levels_arr
+
+
+def neighbor_masks(l: int, table: np.ndarray, dmax: int):
+    """XOR masks for every l-mer within dmax mismatches, and their mismatch counts.
+
+    Sorted by mask, so a window's neighbors u ^ mask share high bits in runs and
+    their offsets lookups stay near each other (1.5x faster queries at 25,774
+    neighbors and 72k SVs).
+    """
+    active = tuple(m for m in range(dmax + 1) if table[m] != 0)
+    return _neighbor_masks_cached(l, active)
 
 
 def _dmax(kernel) -> int | None:
@@ -182,35 +194,37 @@ class LmerIndex:
         # Metal counts hits per distinct weight (level) and combines them on the CPU
         self.table, self.levels = np.unique(self.weights, return_inverse=True)
         self.levels = self.levels.astype(np.int32)
-        blocks = [to_cpu(by)] + ([to_cpu(by_rc)] if by_rc is not None else [])
-        # Entries in column order (each column's fwd then RC windows), so the
-        # stable sort leaves every l-mer's entries sorted by column
-        keys = np.hstack(blocks).ravel().astype(np.int64)
-        W = blocks[0].shape[1]
-        ids = np.repeat(np.arange(self.S, dtype=np.int32), W * len(blocks))
+        by_cpu = np.ascontiguousarray(to_cpu(by), dtype=np.uint32)
+        W = by_cpu.shape[1]
+        if by_rc is not None:
+            by_rc_cpu = np.ascontiguousarray(to_cpu(by_rc), dtype=np.uint32)
+        else:
+            by_rc_cpu = np.empty((self.S, 0), dtype=np.uint32)
         # Window weights (-t 4/5): each entry's, and the query windows' (row_weights)
         self.row_weights = kernel.row_weights
-        vals = None
-        if (
-            kernel.window_weights(W) is not None
-        ):  # an RC window carries its forward weight
-            vals = np.hstack(
-                [
-                    np.broadcast_to(kernel.row_weights(b, rc=k == 1), b.shape)
-                    for k, b in enumerate(blocks)
-                ]
-            ).ravel()
-        keep = keys < self.n_lmers  # PAD past shorter sequences' windows
-        if not keep.all():
-            keys, ids = keys[keep], ids[keep]
-            vals = None if vals is None else vals[keep]
-        counts = np.bincount(keys, minlength=self.n_lmers)
-        self.offsets = np.zeros(self.n_lmers + 1, dtype=np.int64)
+        weighted = kernel.window_weights(W) is not None
+        if weighted:
+            wy = np.ascontiguousarray(kernel.row_weights(by_cpu), dtype=np.uint8)
+            wy_rc = (
+                np.ascontiguousarray(
+                    kernel.row_weights(by_rc_cpu, rc=True), dtype=np.uint8
+                )
+                if by_rc is not None
+                else np.empty((1, 0), dtype=np.uint8)
+            )
+        else:
+            wy = wy_rc = np.empty((1, 0), dtype=np.uint8)
+        counts = _build_csr_counts(by_cpu, by_rc_cpu, self.n_lmers)
+        total = int(counts.sum())
+        off_dtype = np.int32 if total < 2**31 else np.int64
+        self.offsets = np.zeros(self.n_lmers + 1, dtype=off_dtype)
         np.cumsum(counts, out=self.offsets[1:])
-        self.ids = _counting_sort(keys, ids, self.offsets)
-        self.vals = np.zeros(0, dtype=np.uint8)
-        if vals is not None:
-            self.vals = _counting_sort(keys, np.ascontiguousarray(vals), self.offsets)
+        id_dtype = np.uint16 if self.S <= 65535 else np.int32
+        self.ids = np.empty(total, dtype=id_dtype)
+        self.vals = np.empty(total if weighted else 0, dtype=np.uint8)
+        _build_csr_fill(
+            by_cpu, by_rc_cpu, wy, wy_rc, self.offsets, self.ids, self.vals, self.n_lmers
+        )
         self._dev = {}
 
     def _wx(self, bx):
@@ -254,18 +268,20 @@ class LmerIndex:
     def nbytes(self) -> int:
         return self.offsets.nbytes + self.ids.nbytes + self.vals.nbytes
 
-    def pairwise(self, bx, diag_offset=None):
-        """K_raw [B, S] of packed query rows bx [B, W] against the columns.
+    def pairwise(self, bx, diag_offset=None, *, trim=False):
+        """K_raw [B, S] (or [B, S - diag_offset] when trim=True and diag_offset >= 0)
+        of packed query rows bx [B, W] against the columns.
 
         Rows may contain padding windows (any value >= 4^l), which add nothing.
         CPU/CUDA return float64, MLX float32, on bx's device. diag_offset (CPU,
         CUDA): row b is column diag_offset + b of a self-Gram, and only its
-        columns from there on are computed (the rest are 0).
+        columns from there on are computed (the rest are 0 unless trim=True).
         """
         from gkmsvm.kernels.packed import device_of
 
         dev = device_of(bx)
         diag_offset = -1 if diag_offset is None else diag_offset
+        col_start = diag_offset if trim and diag_offset >= 0 else 0
         if dev == "cpu":
             import numba
 
@@ -278,9 +294,10 @@ class LmerIndex:
                 max(1, n_split),
                 self._wx(bx),
                 diag_offset,
+                col_start,
             )
         if dev == "cuda":
-            return self._pairwise_cuda(bx, diag_offset)
+            return self._pairwise_cuda(bx, diag_offset, col_start)
         if diag_offset >= 0:
             raise ValueError("diag_offset is not supported on MLX")
         return self._pairwise_mlx(bx)
@@ -424,6 +441,12 @@ class LmerIndex:
             max(1, min(L * B, 4 * numba.get_num_threads())),
         )
 
+    def _cuda_types(self):
+        return (
+            "int" if self.offsets.dtype == np.int32 else "long long",
+            "unsigned short" if self.ids.dtype == np.uint16 else "int",
+        )
+
     def _arrays(self, dev):
         if dev not in self._dev:
             if dev == "cuda":
@@ -440,7 +463,7 @@ class LmerIndex:
                 import mlx.core as mx
 
                 self._dev[dev] = (
-                    mx.array(self.offsets.astype(np.int32)),
+                    mx.array(self.offsets.astype(np.int32, copy=False)),
                     mx.array(self.ids),
                     mx.array(self.masks),
                     mx.array(self.levels),
@@ -448,14 +471,15 @@ class LmerIndex:
                 )
         return self._dev[dev]
 
-    def _pairwise_cuda(self, bx, diag_offset=-1):
+    def _pairwise_cuda(self, bx, diag_offset=-1, col_start=0):
         import cupy as cp
 
         offsets, ids, masks, weights, vals = self._arrays("cuda")
         bx = cp.ascontiguousarray(bx, dtype=cp.uint32)
         B, W = bx.shape
+        n_cols = self.S - col_start
         if B == 0:
-            return cp.empty((0, self.S), dtype=cp.float64)
+            return cp.empty((0, n_cols), dtype=cp.float64)
         weighted = vals is not None
         wx_stride = 0
         if weighted:
@@ -464,12 +488,13 @@ class LmerIndex:
             wx_stride = row_stride(wx_np, W)
         else:
             wx = vals = cp.zeros(1, dtype=cp.uint8)
-        out = cp.zeros((B, self.S), dtype=cp.float64)
+        out = cp.zeros((B, n_cols), dtype=cp.float64)
         n_items = W * len(self.masks)
         block = 256
+        query = _cuda_fn(_CUDA_SRC, "lmer_index_query", *self._cuda_types())
         for b0 in range(0, B, 65535):  # grid.y limit
             nb = min(65535, B - b0)
-            _cuda_fn(_CUDA_SRC, "lmer_index_query")(
+            query(
                 ((n_items + block - 1) // block, nb),
                 (block,),
                 (
@@ -482,13 +507,14 @@ class LmerIndex:
                     weights,
                     np.int32(len(self.masks)),
                     np.int64(self.n_lmers),
-                    np.int32(self.S),
+                    np.int32(n_cols),
                     out[b0 : b0 + nb],
                     wx[b0:] if wx_stride else wx,
                     np.int32(wx_stride),
                     vals,
                     np.int32(weighted),
                     np.int64(diag_offset + b0 if diag_offset >= 0 else -1),
+                    np.int32(col_start),
                 ),
             )
         return out
@@ -521,7 +547,7 @@ class LmerIndex:
         out = cp.empty(B, dtype=cp.float64)
         n_items = W * len(self.masks)
         block = 256
-        query = _cuda_fn(_CUDA_SRC, "lmer_index_query")
+        query = _cuda_fn(_CUDA_SRC, "lmer_index_query", *self._cuda_types())
         reduce = _cuda_fn(_REDUCE_CUDA, "lmer_index_reduce_rows")
         for b0 in range(0, B, rows):
             nb = min(rows, B - b0)
@@ -546,6 +572,7 @@ class LmerIndex:
                         vals,
                         np.int32(weighted),
                         np.int64(-1),
+                        np.int32(0),
                     ),
                 )
             reduce(
@@ -599,7 +626,7 @@ class LmerIndex:
             cp.ascontiguousarray(cp.asarray(a, dtype=cp.float64))
             for a in (inv_dr, inv_ds, coef)
         )
-        hits = _cuda_fn(_IMPACT_CUDA, "lmer_index_impact_hits")
+        hits = _cuda_fn(_IMPACT_CUDA, "lmer_index_impact_hits", *self._cuda_types())
         mark = _cuda_fn(_IMPACT_CUDA, "lmer_index_impact_mark")
         reduce = _cuda_fn(_IMPACT_CUDA, "lmer_index_impact_reduce")
         block = 256
@@ -701,7 +728,7 @@ class LmerIndex:
             cp.ascontiguousarray(cp.asarray(a, dtype=cp.float64))
             for a in (inv_dr, inv_da, inv_ds, coef)
         )
-        hits = _cuda_fn(_IMPACT_CUDA, "lmer_index_impact_hits")
+        hits = _cuda_fn(_IMPACT_CUDA, "lmer_index_impact_hits", *self._cuda_types())
         reduce = _cuda_fn(_IMPACT_CUDA, "lmer_index_vdelta_reduce")
         block = 256
         for b0 in range(0, n, rows):
@@ -1080,7 +1107,7 @@ class LmerIndex:
         # (a 1-element MLX input would be a constant, not a device pointer)
         slot_wt = np.zeros(2) if slot_wt is None else slot_wt
         n_items = L * B
-        per_launch = max(1, _MUTANTS_SCRATCH_BYTES // (5 * S * 8))
+        per_launch = max(1, _MUTANTS_SCRATCH_BYTES // (4 * S * 8))
         ints = (L, B, l, S, len(self.masks), self.n_lmers, R, int(weighted), int(rbf))
         floats = (float(gamma) if rbf else 0.0, float(np.exp(-gamma)) if rbf else 1.0)
         if device_of(ref) == "cuda":
@@ -1102,16 +1129,16 @@ class LmerIndex:
             inv_ds_d = f64(inv_ds)
             coef_d = f64(coef)
             per_launch = min(
-                per_launch, max(1, _IMPACT_ITEMS // max(1, 5 * l * len(self.masks)))
+                per_launch, max(1, _IMPACT_ITEMS // max(1, 4 * l * len(self.masks)))
             )
             out = cp.empty(4 * n_items, dtype=cp.float64)
-            scratch = cp.zeros(min(per_launch, n_items) * 5 * S, dtype=cp.float64)
-            hits = _cuda_fn(_MUTANTS_CUDA, "lmer_index_mutants_hits")
+            scratch = cp.zeros(min(per_launch, n_items) * 4 * S, dtype=cp.float64)
+            hits = _cuda_fn(_MUTANTS_CUDA, "lmer_index_mutants_hits", *self._cuda_types())
             reduce = _cuda_fn(_MUTANTS_CUDA, "lmer_index_mutants_reduce")
             block = _MUTANTS_THREADS
             for i0 in range(0, n_items, per_launch):
                 n = min(per_launch, n_items - i0)
-                n_total = n * 5 * l * len(self.masks)
+                n_total = n * 4 * l * len(self.masks)
                 if n_total > 0:
                     hits(
                         ((n_total + block - 1) // block,),
@@ -1125,8 +1152,6 @@ class LmerIndex:
                             masks,
                             weights,
                             slot_wt_d,
-                            inv_dx_d,
-                            inv_dmut_d,
                             scratch,
                             np.int64(i0),
                             np.int32(n),
@@ -1158,6 +1183,7 @@ class LmerIndex:
                         np.int32(B),
                         np.int32(l),
                         np.int32(S),
+                        np.int64(self.n_lmers),
                         np.int32(rbf),
                         np.float64(floats[0]),
                         np.float64(floats[1]),
@@ -1191,23 +1217,25 @@ class LmerIndex:
             f32(inv_ds),
             f32(coef),
         ]
+        max_groups = min(
+            _METAL_REDUCE_GROUPS, max(1, _MUTANTS_SCRATCH_BYTES // (4 * S * 4))
+        )
+        per_chunk = max(1, _METAL_REDUCE_ITEMS // max(1, 4 * l * len(self.masks)))
         parts = []
-        for i0 in range(0, n_items, per_launch):
-            n = min(per_launch, n_items - i0)
+        for i0 in range(0, n_items, per_chunk):
+            n = min(per_chunk, n_items - i0)
+            G = min(n, max_groups)
             _, part = _metal_mutants()(
                 inputs=inputs
-                + [mx.array((i0,) + ints, dtype=mx.int64).astype(mx.int32)]
+                + [mx.array((i0, n, G) + ints, dtype=mx.int64).astype(mx.int32)]
                 + [mx.array(floats, dtype=mx.float32)],
                 template=[],
-                grid=(n * _METAL_MUTANTS_THREADS, 1, 1),
+                grid=(G * _METAL_MUTANTS_THREADS, 1, 1),
                 threadgroup=(_METAL_MUTANTS_THREADS, 1, 1),
-                output_shapes=[(n * 5 * S,), (4 * n_items,)],
+                output_shapes=[(G * 4 * S,), (4 * n,)],
                 output_dtypes=[mx.float32, mx.float32],
                 init_value=0,
             )
-            parts.append(part)
-        # Each launch writes only its items (the rest stay 0)
-        out = parts[0]
-        for part in parts[1:]:
-            out = out + part
+            parts.append(part.reshape(4, n))
+        out = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
         return out.reshape(4, L, B)
