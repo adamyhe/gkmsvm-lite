@@ -93,6 +93,94 @@ def _fast_codes(out, seq, mapping, allow_n, allow_other):
         out[i] = 0
 
 
+@numba.njit(parallel=True, cache=True)
+def _fast_codes_batch(buf, offsets, out, mapping, allow_n, allow_other):
+    """Parallel batch ASCII -> uint8 base codes into [B, L_max] out.
+
+    Returns (err_code, n_other): err_code == 1 (disallowed N), 2 (disallowed
+    non-ACGTN); n_other is the count of sequences containing non-ACGTN letters.
+    """
+    B = offsets.shape[0] - 1
+    errs = np.zeros(B, dtype=np.int8)
+    other_flags = np.zeros(B, dtype=np.int8)
+    for b in numba.prange(B):
+        s0 = offsets[b]
+        s1 = offsets[b + 1]
+        has_other = 0
+        err = 0
+        for j in range(s1 - s0):
+            c = mapping[buf[s0 + j]]
+            if c < 4:
+                out[b, j] = c
+            elif c == 4:
+                if not allow_n:
+                    err = 1
+                    break
+                out[b, j] = 0
+            else:
+                if not allow_other:
+                    err = 2
+                    break
+                has_other = 1
+                out[b, j] = 0
+        errs[b] = err
+        other_flags[b] = has_other
+    first_err = 0
+    n_other = 0
+    for b in range(B):
+        if first_err == 0 and errs[b] != 0:
+            first_err = int(errs[b])
+        n_other += int(other_flags[b])
+    return first_err, n_other
+
+
+def encode_codes_batch(
+    sequences: list[str] | tuple[str, ...],
+    *,
+    allow_n: bool = False,
+    allow_other: bool = False,
+    return_other_count: bool = False,
+):
+    """Encode a list/tuple of DNA strings directly into ([B, L_max] uint8, lengths).
+
+    Avoids per-sequence Python/Numba call overhead and intermediate arrays.
+    When return_other_count=True, also returns the number of sequences
+    containing non-ACGTN letters (counted in the same pass).
+    """
+    B = len(sequences)
+    if B == 0:
+        raise ValueError("Sequence list must be non-empty")
+    lengths = np.fromiter((len(s) for s in sequences), dtype=np.int64, count=B)
+    if (lengths == 0).any():
+        raise ValueError("Sequence must be non-empty")
+    L_max = int(lengths.max())
+    offsets = np.empty(B + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(lengths, out=offsets[1:])
+    try:
+        raw = "".join(sequences).encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "Invalid base in sequence (pass allow_other=True to read "
+            "non-ACGTN letters as N)"
+        ) from exc
+    buf = np.frombuffer(raw, dtype=np.uint8)
+    out = np.zeros((B, L_max), dtype=np.uint8)
+    err, n_other = _fast_codes_batch(
+        buf, offsets, out, _CODE_MAPPING, allow_n or allow_other, allow_other
+    )
+    if err == 1:
+        raise ValueError("Invalid base in sequence (pass allow_n=True for N)")
+    if err == 2:
+        raise ValueError(
+            "Invalid base in sequence (pass allow_other=True to read "
+            "non-ACGTN letters as N)"
+        )
+    if return_other_count:
+        return out, lengths, n_other
+    return out, lengths
+
+
 def encode_codes(
     sequence: str, *, allow_n: bool = False, allow_other: bool = False
 ) -> np.ndarray:

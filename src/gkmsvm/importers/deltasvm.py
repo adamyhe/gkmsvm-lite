@@ -14,8 +14,32 @@ from pathlib import Path
 
 import numpy as np
 
-from gkmsvm.deltasvm import DeltaSVM, _kmer_to_index
+from gkmsvm.deltasvm import DeltaSVM
 from gkmsvm.importers import _open_auto
+
+_BASE_LUT = {
+    "A": 0,
+    "C": 1,
+    "G": 2,
+    "T": 3,
+    "a": 0,
+    "c": 1,
+    "g": 2,
+    "t": 3,
+}
+
+
+def _parse_kmer_index(kmer: str) -> int:
+    """Convert an ACGT k-mer string (case-insensitive) to its big-endian index,
+    or return -1 if it contains any non-ACGT character."""
+    idx = 0
+    lut = _BASE_LUT
+    for ch in kmer:
+        v = lut.get(ch)
+        if v is None:
+            return -1
+        idx = (idx << 2) | v
+    return idx
 
 
 def load_deltasvm_model(
@@ -51,7 +75,7 @@ def load_deltasvm_model(
     """
     path = Path(path)
     k = None
-    kmer_weights: dict[str, float] = {}
+    weights: np.ndarray | None = None
     has_rc_column = False
     header_rc_false = False
 
@@ -60,7 +84,7 @@ def load_deltasvm_model(
             line = line.strip()
             if not line:
                 continue
-            if line.startswith("#"):
+            if line[0] == "#":
                 if "include_rc=false" in line.lower():
                     header_rc_false = True
                 continue
@@ -69,10 +93,11 @@ def load_deltasvm_model(
             if len(parts) == 1:
                 parts = line.split()
 
-            if len(parts) == 3:
+            n_parts = len(parts)
+            if n_parts == 3:
                 kmer, revcomp, weight_str = parts
                 has_rc_column = True
-            elif len(parts) == 2:
+            elif n_parts == 2:
                 kmer, weight_str = parts
                 revcomp = None
             else:
@@ -80,39 +105,39 @@ def load_deltasvm_model(
                     f"Line {line_num}: expected 2 or 3 columns, got: {line[:80]}"
                 )
 
-            kmer = kmer.upper()
-            if not all(b in "ACGT" for b in kmer):
+            idx = _parse_kmer_index(kmer)
+            if idx < 0:
                 if line_num == 1:
                     try:
                         float(weight_str)
                     except ValueError:
                         continue
-                raise ValueError(f"Line {line_num}: invalid bases in k-mer '{kmer}'")
-
-            if k is None:
-                k = len(kmer)
-            elif len(kmer) != k:
                 raise ValueError(
-                    f"Line {line_num}: k-mer length {len(kmer)} != expected {k}"
+                    f"Line {line_num}: invalid bases in k-mer '{kmer.upper()}'"
                 )
 
-            kmer_weights[kmer] = float(weight_str)
-            if revcomp is not None:
-                revcomp = revcomp.upper()
-                if all(b in "ACGT" for b in revcomp) and len(revcomp) == k:
-                    kmer_weights[revcomp] = float(weight_str)
+            klen = len(kmer)
+            if k is None:
+                k = klen
+                if l < k:
+                    raise ValueError(f"l ({l}) must be >= k ({k})")
+                weights = np.zeros(4**k, dtype=dtype)
+            elif klen != k:
+                raise ValueError(
+                    f"Line {line_num}: k-mer length {klen} != expected {k}"
+                )
 
-    if k is None:
+            w = float(weight_str)
+            weights[idx] = w
+            if revcomp is not None and len(revcomp) == k:
+                rc_idx = _parse_kmer_index(revcomp)
+                if rc_idx >= 0:
+                    weights[rc_idx] = w
+
+    if k is None or weights is None:
         raise ValueError("Empty weight file")
-
-    if l < k:
-        raise ValueError(f"l ({l}) must be >= k ({k})")
 
     if include_rc is None:
         include_rc = not (has_rc_column or header_rc_false)
-
-    weights = np.zeros(4**k, dtype=dtype)
-    for kmer, w in kmer_weights.items():
-        weights[_kmer_to_index(kmer)] = w
 
     return DeltaSVM(weights, l, k, include_rc=include_rc, bias=bias, device=device)

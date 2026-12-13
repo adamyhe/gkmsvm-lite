@@ -28,11 +28,15 @@ __device__ __forceinline__ unsigned int masked_key(
 
 #define PAD_WINDOW 0xFFFFFFFFu  // past a shorter sequence's windows: skipped
 
-// counts[m, key + 1] += 1 for every column window (m = mask in chunk)
+// Single-buffer [M, K + 2] CSR build:
+//   1) masked_hist increments buf[m, key + 2]
+//   2) in-place cumsum -> buf[m, 0] == 0, buf[m, key + 1] == start(key)
+//   3) masked_scatter atomically increments buf[m, key + 1] from start(key) to
+//      end(key) == start(key + 1); afterwards buf[m, 0..K] holds exact CSR offsets!
 extern "C" __global__ void masked_hist(
     const unsigned int* __restrict__ by, long long n_win,
     const unsigned int* __restrict__ runs, int R, int M, long long K,
-    int* __restrict__ counts)
+    int* __restrict__ buf)
 {
     long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (long long)M * n_win) return;
@@ -40,16 +44,16 @@ extern "C" __global__ void masked_hist(
     long long w = idx % n_win;
     if (by[w] == PAD_WINDOW) return;
     unsigned int key = masked_key(by[w], runs + m * R * 3, R);
-    atomicAdd(&counts[m * (K + 1) + key + 1], 1);
+    atomicAdd(&buf[m * (K + 2) + key + 2], 1);
 }
 
 // colseq[m, slot] = column sequence of each window (uint16: column tiles are
-// at most 8192 sequences), slots from fill (bucket starts)
+// at most 8192 sequences), slots from buf[m, key + 1]
 extern "C" __global__ void masked_scatter(
     const unsigned int* __restrict__ by, long long n_win, int Wy,
     const int* __restrict__ seq_of_row,
     const unsigned int* __restrict__ runs, int R, int M, long long K,
-    int* __restrict__ fill, unsigned short* __restrict__ colseq)
+    int* __restrict__ buf, unsigned short* __restrict__ colseq)
 {
     long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (long long)M * n_win) return;
@@ -57,7 +61,7 @@ extern "C" __global__ void masked_scatter(
     long long w = idx % n_win;
     if (by[w] == PAD_WINDOW) return;
     unsigned int key = masked_key(by[w], runs + m * R * 3, R);
-    int slot = atomicAdd(&fill[m * K + key], 1);
+    int slot = atomicAdd(&buf[m * (K + 2) + key + 1], 1);
     colseq[m * n_win + slot] = (unsigned short)seq_of_row[w / Wy];
 }
 
@@ -87,7 +91,7 @@ extern "C" __global__ void masked_join(
         unsigned int u = bx[(long long)b * Wx + i];
         if (u == PAD_WINDOW) continue;
         unsigned int key = masked_key(u, s_runs + m * R * 3, R);
-        const int* off = offsets + m * (K + 1);
+        const int* off = offsets + m * (K + 2);
         const unsigned short* cs = colseq + m * n_win;
         int hi = off[key + 1];
         for (int t = off[key] + lane; t < hi; t += lanes) atomicAdd(&counts[cs[t]], 1);
@@ -105,7 +109,7 @@ extern "C" __global__ void masked_scatter_w(
     const unsigned int* __restrict__ by, long long n_win, int Wy,
     const int* __restrict__ seq_of_row, const unsigned char* __restrict__ wby,
     const unsigned int* __restrict__ runs, int R, int M, long long K,
-    int* __restrict__ fill, unsigned short* __restrict__ colseq,
+    int* __restrict__ buf, unsigned short* __restrict__ colseq,
     unsigned char* __restrict__ colwt)
 {
     long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -114,7 +118,7 @@ extern "C" __global__ void masked_scatter_w(
     long long w = idx % n_win;
     if (by[w] == PAD_WINDOW) return;
     unsigned int key = masked_key(by[w], runs + m * R * 3, R);
-    int slot = atomicAdd(&fill[m * K + key], 1);
+    int slot = atomicAdd(&buf[m * (K + 2) + key + 1], 1);
     colseq[m * n_win + slot] = (unsigned short)seq_of_row[w / Wy];
     colwt[m * n_win + slot] = wby[w];
 }
@@ -144,7 +148,7 @@ extern "C" __global__ void masked_join_w(
         unsigned int u = bx[(long long)b * Wx + i];
         if (u == PAD_WINDOW) continue;
         unsigned int key = masked_key(u, s_runs + m * R * 3, R);
-        const int* off = offsets + m * (K + 1);
+        const int* off = offsets + m * (K + 2);
         const unsigned short* cs = colseq + m * n_win;
         const unsigned char* cw = colwt + m * n_win;
         unsigned long long a = wx[(long long)b * wx_stride + i];
@@ -164,8 +168,10 @@ extern "C" __global__ void masked_join_w(
 # (uint64 with window weights)
 _GPU_COL_TILE = 8192
 _GPU_COL_TILE_W = 4096
-# Masks per index build: bounds index memory (offsets + one id per window per mask)
+# Masks per index build: capped both by _GPU_MASK_CHUNK and _GPU_INDEX_BYTES
+# so large j (l >= 13) stays within GPU memory.
 _GPU_MASK_CHUNK = 32
+_GPU_INDEX_BYTES = 256 * 2**20
 # Threads that share one bucket scan in the join (power of two <= 32)
 _GPU_JOIN_LANES = 16  # best on a Titan Xp (sweep 1-32: 16 > 8 > 4 > 32 > 1)
 # One (mask, window) item per lane group beat one query window looping over
@@ -231,42 +237,53 @@ def masked_pairwise_gpu(
         res_tile = cp.zeros((B, S), dtype=cp.float64)
         for j, coef, positions in plan:
             K = 1 << (2 * j)
+            per_mask_bytes = 4 * (K + 2) + (3 if weighted else 2) * n_win
+            chunk_m = min(
+                _GPU_MASK_CHUNK,
+                len(positions),
+                max(1, _GPU_INDEX_BYTES // max(1, per_mask_bytes)),
+            )
+            # Reuse a single [chunk_m, K + 2] buffer across chunks (3x less
+            # offset memory, zero fill copy, in-place cumsum)
+            buf_pool = cp.empty((chunk_m, K + 2), dtype=cp.int32)
+            colseq_pool = cp.empty((chunk_m, n_win), dtype=cp.uint16)
+            colwt_pool = (
+                cp.empty((chunk_m, n_win), dtype=cp.uint8) if weighted else None
+            )
             # the joins' trailing arguments
             tail = (np.int64(n_win), np.int32(S), np.float64(coef), res_tile)
             tail += (np.int32(_GPU_JOIN_LANES),)
-            for m0 in range(0, len(positions), _GPU_MASK_CHUNK):
-                runs_np = mask_runs(positions[m0 : m0 + _GPU_MASK_CHUNK])
+            for m0 in range(0, len(positions), chunk_m):
+                runs_np = mask_runs(positions[m0 : m0 + chunk_m])
                 M, R = runs_np.shape[0], runs_np.shape[1]
                 runs = cp.asarray(runs_np.ravel())
                 mask_args = (runs, np.int32(R), np.int32(M), np.int64(K))
-                counts = cp.zeros((M, K + 1), dtype=cp.int32)
+                buf = buf_pool[:M]
+                buf.fill(0)
+                colseq = colseq_pool[:M]
                 grid = (M * n_win + block - 1) // block
-                hist((grid,), (block,), (by, np.int64(n_win), *mask_args, counts))
-                offsets = cp.cumsum(counts, axis=1, dtype=cp.int32)
-                # A copy: with one mask the slice is already contiguous, and the
-                # scatter's atomics would otherwise overwrite offsets
-                fill = offsets[:, :K].copy()
-                colseq = cp.empty((M, n_win), dtype=cp.uint16)
+                hist((grid,), (block,), (by, np.int64(n_win), *mask_args, buf))
+                cp.cumsum(buf, axis=1, dtype=cp.int32, out=buf)
                 if weighted:
-                    colwt = cp.empty((M, n_win), dtype=cp.uint8)
+                    colwt = colwt_pool[:M]
                     scatter_w(
                         (grid,),
                         (block,),
-                        (*col_args, wby, *mask_args, fill, colseq, colwt),
+                        (*col_args, wby, *mask_args, buf, colseq, colwt),
                     )
                     join_w(
                         (B,),
                         (block,),
-                        (bx, np.int32(Wx), *wx_args, *mask_args, offsets, colseq)
+                        (bx, np.int32(Wx), *wx_args, *mask_args, buf, colseq)
                         + (colwt, *tail),
                         shared_mem=S * 8 + M * R * 3 * 4,
                     )
                     continue
-                scatter((grid,), (block,), (*col_args, *mask_args, fill, colseq))
+                scatter((grid,), (block,), (*col_args, *mask_args, buf, colseq))
                 join(
                     (B,),
                     (block,),
-                    (bx, np.int32(Wx), *mask_args, offsets, colseq, *tail),
+                    (bx, np.int32(Wx), *mask_args, buf, colseq, *tail),
                     shared_mem=(S + M * R * 3) * 4,
                 )
         result[:, c0:c1] = res_tile

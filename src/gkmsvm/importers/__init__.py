@@ -61,7 +61,8 @@ def build_model(
     device: str,
 ):
     """GkmSVM from parsed SVs, taking L, k, d, gamma, M, H, norc from header."""
-    from gkmsvm.codec import encode_codes
+    from gkmsvm.codec import encode_codes_batch
+    from gkmsvm.inputs import _uniform_or_lengths
     from gkmsvm.svm import GkmSVM
 
     if not sequences:
@@ -74,8 +75,11 @@ def build_model(
             f"number of sequences ({len(sequences)})"
         )
     # The model was fit with every non-ACGT letter read as A (as N packs), so
-    # SVs holding other letters load as N, with a warning
-    other = sum(bool(set(seq.upper()) - set("ACGTN")) for seq in sequences)
+    # SVs holding other letters load as N, with a warning. Encode and count in
+    # one parallel pass over the concatenated string buffer.
+    support_sequences, raw_lengths, other = encode_codes_batch(
+        sequences, allow_other=True, return_other_count=True
+    )
     if other:
         import warnings
 
@@ -84,12 +88,7 @@ def build_model(
             "reading them as N (scored as A, as LS-GKM does)",
             stacklevel=3,
         )
-    encoded = [encode_codes(seq, allow_other=True) for seq in sequences]
-    # SVs of different lengths (LS-GKM trained on peaks as they are) are
-    # padded to the longest, with sv_lengths
-    from gkmsvm.inputs import as_batch
-
-    support_sequences, sv_lengths = as_batch(encoded)
+    sv_lengths = _uniform_or_lengths(raw_lengths, support_sequences.shape)
     kernel_type = header.get("kernel_type")
     if kernel_type is None:
         raise ValueError("Model file missing kernel_type field")

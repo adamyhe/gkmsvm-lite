@@ -159,6 +159,10 @@ def _query_reduce_cpu(
     S = inv_ds.shape[0]
     rbf = not np.isnan(gamma)
     floor = np.exp(-gamma) if rbf else 1.0
+    sum_coef = 0.0
+    if rbf:
+        for j in range(S):
+            sum_coef += coef[j]
     out = np.zeros(B)
     for task in prange(n_tasks):
         acc = np.zeros(S)
@@ -170,17 +174,22 @@ def _query_reduce_cpu(
                     acc, bx[b, i], a, offsets, ids, vals, masks, weights, n_lmers
                 )
             scale = inv_dx[b]
-            total = 0.0
             if rbf:
+                total = sum_coef
                 g = gamma * scale
                 for j in range(S):
-                    total += coef[j] * np.exp(g * acc[j] * inv_ds[j])
-                    acc[j] = 0.0
+                    aj = acc[j]
+                    if aj != 0.0:
+                        total += coef[j] * (np.exp(g * aj * inv_ds[j]) - 1.0)
+                        acc[j] = 0.0
                 total *= floor
             else:
+                total = 0.0
                 for j in range(S):
-                    total += coef[j] * acc[j] * inv_ds[j]
-                    acc[j] = 0.0
+                    aj = acc[j]
+                    if aj != 0.0:
+                        total += coef[j] * aj * inv_ds[j]
+                        acc[j] = 0.0
                 total *= scale
             out[b] = total
     return out

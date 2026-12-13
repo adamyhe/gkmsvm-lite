@@ -575,19 +575,39 @@ def cmd_to_deltasvm(args: argparse.Namespace) -> None:
 
 
 def _save_deltasvm_weights(dsvm, path: Path) -> None:
-    """Write DeltaSVM weights in kmer<TAB>weight format."""
+    """Write DeltaSVM weights in kmer<TAB>weight format using a half-kmer lookup table."""
     from gkmsvm.backend import to_cpu
     from gkmsvm.deltasvm import _index_to_kmer
 
-    weights = to_cpu(dsvm.weights)
+    weights = np.asarray(to_cpu(dsvm.weights), dtype=np.float64)
     k = dsvm.k
+    hi_k = k // 2
+    lo_k = k - hi_k
+    lo_shift = 2 * lo_k
+    lo_mask = (1 << lo_shift) - 1
+    hi_tab = [_index_to_kmer(i, hi_k) for i in range(4**hi_k)] if hi_k > 0 else [""]
+    lo_tab = [_index_to_kmer(i, lo_k) for i in range(4**lo_k)]
+    nz = np.flatnonzero(weights)
+    chunk = 32768
     with open(path, "w") as f:
         if not dsvm.include_rc:
             f.write("# include_rc=false (RC already in weights)\n")
-        for idx in range(weights.shape[0]):
-            w = float(weights[idx])
-            if w != 0.0:
-                f.write(f"{_index_to_kmer(idx, k)}\t{w:.8g}\n")
+        for s0 in range(0, len(nz), chunk):
+            sub_idx = nz[s0 : s0 + chunk].tolist()
+            sub_w = weights[nz[s0 : s0 + chunk]].tolist()
+            if hi_k > 0:
+                f.write(
+                    "".join(
+                        f"{hi_tab[idx >> lo_shift]}{lo_tab[idx & lo_mask]}\t{w:.8g}\n"
+                        for idx, w in zip(sub_idx, sub_w)
+                    )
+                )
+            else:
+                f.write(
+                    "".join(
+                        f"{lo_tab[idx]}\t{w:.8g}\n" for idx, w in zip(sub_idx, sub_w)
+                    )
+                )
 
 
 def cmd_score_variants(args: argparse.Namespace) -> None:
@@ -602,9 +622,9 @@ def cmd_score_variants(args: argparse.Namespace) -> None:
     if use_vcf:
         if not args.genome:
             _fail("-i/--input variants require --genome")
-        from gkmsvm.codec import encode_codes
+        from gkmsvm.codec import encode_codes_batch
         from gkmsvm.fasta import variant_sequences
-        from gkmsvm.inputs import as_batch
+        from gkmsvm.inputs import _uniform_or_lengths
 
         length = args.length or _model_length(model) or TRAIN_LENGTH
         ref_seqs, alt_seqs, ref_names, mask = variant_sequences(
@@ -618,12 +638,10 @@ def cmd_score_variants(args: argparse.Namespace) -> None:
             )
         if not ref_seqs:
             _fail("no valid variants left after genome window extraction")
-        X_ref, ref_len = as_batch(
-            [encode_codes(s, allow_other=True) for s in ref_seqs]
-        )
-        X_alt, alt_len = as_batch(
-            [encode_codes(s, allow_other=True) for s in alt_seqs]
-        )
+        X_ref, ref_len_arr = encode_codes_batch(ref_seqs, allow_other=True)
+        X_alt, alt_len_arr = encode_codes_batch(alt_seqs, allow_other=True)
+        ref_len = _uniform_or_lengths(ref_len_arr, X_ref.shape)
+        alt_len = _uniform_or_lengths(alt_len_arr, X_alt.shape)
     else:
         if args.ref is None or args.alt is None:
             _fail("give both --ref and --alt, or -i/--input with --genome")

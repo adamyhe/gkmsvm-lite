@@ -205,21 +205,43 @@ def loci_sequences(loci, sequences, *, in_window, chroms=None, summit=True):
         else (np.asarray(loci["start"]) + np.asarray(loci["end"])) // 2
     )
 
-    mask = np.zeros(len(loci["chrom"]), dtype=bool)
-    seqs = []
+    n_loci = len(loci["chrom"])
+    mask = np.zeros(n_loci, dtype=bool)
+    chrom_set = set(chroms) if chroms is not None else None
+    chrom_lens: dict[str, int] = {}
+    by_chrom: dict[str, list[tuple[int, int, int]]] = {}
+    half = in_window // 2
     for i, (chrom, mid) in enumerate(zip(loci["chrom"], centers)):
-        if chroms is not None and chrom not in chroms:
+        chrom_s = str(chrom)
+        if chrom_set is not None and chrom_s not in chrom_set:
             continue
-        if chrom not in sequences:
-            continue
-
-        start = int(mid) - in_window // 2
+        clen = chrom_lens.get(chrom_s)
+        if clen is None:
+            if chrom_s not in sequences:
+                continue
+            clen = len(sequences[chrom_s])
+            chrom_lens[chrom_s] = clen
+        start = int(mid) - half
         end = start + in_window
-        if start < 0 or end > len(sequences[chrom]):
+        if start < 0 or end > clen:
             continue
-
-        seqs.append(str(sequences[chrom][start:end]))
         mask[i] = True
+        by_chrom.setdefault(chrom_s, []).append((i, start, end))
+
+    ordered: list[str | None] = [None] * n_loci
+    for chrom_s, items in by_chrom.items():
+        min_s = min(s for _, s, _ in items)
+        max_e = max(e for _, _, e in items)
+        if len(items) >= 128 or (max_e - min_s) <= len(items) * 4096:
+            # Single contiguous disk read per chromosome for large/clustered batches
+            chunk = str(sequences[chrom_s][min_s:max_e])
+            for i, s, e in items:
+                ordered[i] = chunk[s - min_s : e - min_s]
+        else:
+            chrom_rec = sequences[chrom_s]
+            for i, s, e in items:
+                ordered[i] = str(chrom_rec[s:e])
+    seqs = [s for s in ordered if s is not None]
     return seqs, mask
 
 
@@ -348,37 +370,62 @@ def variant_sequences(
         ]
     )
     mask = np.zeros(n, dtype=bool)
-    ref_seqs: list[str] = []
-    alt_seqs: list[str] = []
-    names: list[str] = []
-    mismatches = 0
-
+    chrom_set = set(chroms) if chroms is not None else None
+    chrom_lens: dict[str, int] = {}
+    by_chrom: dict[str, list[tuple[int, int, int, int, int, str, str]]] = {}
+    half = in_window // 2
     for i in range(n):
         chrom = str(variants["chrom"][i])
-        if chroms is not None and chrom not in chroms:
+        if chrom_set is not None and chrom not in chrom_set:
             continue
-        if chrom not in genome:
-            continue
+        clen = chrom_lens.get(chrom)
+        if clen is None:
+            if chrom not in genome:
+                continue
+            clen = len(genome[chrom])
+            chrom_lens[chrom] = clen
         pos = int(variants["pos"][i])
         ref_a = str(variants["ref"][i]).upper()
         alt_a = str(variants["alt"][i]).upper()
         v_start = pos - 1
         v_end = v_start + len(ref_a)
         center = (v_start + v_end) // 2
-        w_start = center - in_window // 2
+        w_start = center - half
         w_end = w_start + in_window
-        if w_start < 0 or w_end > len(genome[chrom]) or v_start < w_start or v_end > w_end:
+        if w_start < 0 or w_end > clen or v_start < w_start or v_end > w_end:
             continue
-        seq = str(genome[chrom][w_start:w_end]).upper()
-        rel_s = v_start - w_start
-        rel_e = v_end - w_start
-        if check_ref and seq[rel_s:rel_e] != ref_a:
-            mismatches += 1
-        alt_seq = seq[:rel_s] + alt_a + seq[rel_e:]
-        ref_seqs.append(seq)
-        alt_seqs.append(alt_seq)
-        names.append(str(names_in[i]))
         mask[i] = True
+        by_chrom.setdefault(chrom, []).append(
+            (i, w_start, w_end, v_start - w_start, v_end - w_start, ref_a, alt_a)
+        )
+
+    ordered_ref: list[str | None] = [None] * n
+    ordered_alt: list[str | None] = [None] * n
+    mismatches = 0
+    for chrom, items in by_chrom.items():
+        min_s = min(it[1] for it in items)
+        max_e = max(it[2] for it in items)
+        if len(items) >= 128 or (max_e - min_s) <= len(items) * 4096:
+            chunk = str(genome[chrom][min_s:max_e]).upper()
+            for i, w_start, w_end, rel_s, rel_e, ref_a, alt_a in items:
+                seq = chunk[w_start - min_s : w_end - min_s]
+                if check_ref and seq[rel_s:rel_e] != ref_a:
+                    mismatches += 1
+                ordered_ref[i] = seq
+                ordered_alt[i] = seq[:rel_s] + alt_a + seq[rel_e:]
+        else:
+            chrom_rec = genome[chrom]
+            for i, w_start, w_end, rel_s, rel_e, ref_a, alt_a in items:
+                seq = str(chrom_rec[w_start:w_end]).upper()
+                if check_ref and seq[rel_s:rel_e] != ref_a:
+                    mismatches += 1
+                ordered_ref[i] = seq
+                ordered_alt[i] = seq[:rel_s] + alt_a + seq[rel_e:]
+
+    valid_idx = np.flatnonzero(mask)
+    ref_seqs = [ordered_ref[i] for i in valid_idx.tolist()]
+    alt_seqs = [ordered_alt[i] for i in valid_idx.tolist()]
+    names = [str(names_in[i]) for i in valid_idx.tolist()]
 
     if mismatches:
         warnings.warn(

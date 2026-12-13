@@ -533,7 +533,7 @@ _METAL_REDUCE = """
             if (k != 0.0f)
                 atomic_store_explicit(&scratch[sbase + s], 0.0f, memory_order_relaxed);
             k *= dx * inv_ds[s];
-            acc += coef[s] * (rbf ? exp(gamma * k) : k);
+            acc += coef[s] * (rbf ? (k != 0.0f ? exp(gamma * k) : 1.0f) : k);
         }
         acc = simd_sum(acc);
         if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = acc;
