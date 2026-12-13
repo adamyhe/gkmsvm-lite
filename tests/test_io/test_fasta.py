@@ -89,9 +89,19 @@ class TestExtractLoci:
         X, mask = extract_loci(loci, genome, in_window=4, return_mask=True)
         # Second and third run off chr1, fourth is not in the genome.
         assert mask.tolist() == [True, False, False, False, True]
-        assert X.shape == (2, 4, 4)
-        assert X[0].argmax(axis=0).tolist() == [3, 0, 1, 2]  # TACG
-        assert X[1].sum(axis=0).tolist() == [1, 1, 1, 0]  # CGTN
+        assert X.shape == (2, 4)
+        assert X.dtype.name == "uint8"
+        assert X[0].tolist() == [3, 0, 1, 2]  # TACG
+        assert X[1].tolist() == [1, 2, 3, 0]  # CGTN (N -> A=0)
+
+        # Opt-in one_hot=True preserves [N, 4, L] int8 with N as all-zero
+        X_oh, mask_oh = extract_loci(
+            loci, genome, in_window=4, return_mask=True, one_hot=True
+        )
+        assert mask_oh.tolist() == mask.tolist()
+        assert X_oh.shape == (2, 4, 4)
+        assert X_oh[0].argmax(axis=0).tolist() == [3, 0, 1, 2]
+        assert X_oh[1].sum(axis=0).tolist() == [1, 1, 1, 0]  # CGTN
 
     def test_mask_covers_chroms_filter(self, genome):
         pd = pytest.importorskip("pandas")
@@ -117,7 +127,10 @@ class TestExtractLoci:
         loci = pd.DataFrame({"chrom": ["chr1"], "start": [0], "end": [2]})
         out = extract_loci(loci, genome, in_window=4)
         assert len(out) == 1
-        assert out[0].shape == (0, 4, 4)
+        assert out[0].shape == (0, 4)
+        assert out[0].dtype.name == "uint8"
+        out_oh = extract_loci(loci, genome, in_window=4, one_hot=True)
+        assert out_oh[0].shape == (0, 4, 4)
 
     def test_narrowpeak_summit_centers_windows(self, genome, tmp_path):
         """narrowPeak column 10 is the summit offset; -1 (and BED) means midpoint."""
@@ -135,10 +148,10 @@ class TestExtractLoci:
         assert loci["name"].tolist() == ["p1", "chr1:2-14", "chr1:6-8"]
         X, mask = extract_loci(bed, genome, in_window=4, return_mask=True)
         seq = "ACGTACGTACGTACGTACGT"
-        got = ["".join("ACGT"[i] for i in x.argmax(axis=0)) for x in X]
+        got = ["".join("ACGT"[i] for i in x) for x in X]
         assert got == [seq[9:13], seq[6:10], seq[5:9]]  # center - 4 // 2
         mid = extract_loci(bed, genome, in_window=4, summit=False)[0]
-        assert "".join("ACGT"[i] for i in mid[0].argmax(axis=0)) == seq[6:10]
+        assert "".join("ACGT"[i] for i in mid[0]) == seq[6:10]
 
     def test_gzip_fasta_and_loci(self, tmp_path):
         import gzip
@@ -240,14 +253,18 @@ class TestVariants:
         assert er == refs and ea == alts
         assert emask.tolist() == mask.tolist()
 
-        # SNP-only: extract_variants returns [N, 4, in_window] int8 one-hot arrays
+        # SNP-only: extract_variants returns [N, in_window] uint8 base codes by default
         snp_vcf = tmp_path / "snps.vcf"
         snp_vcf.write_text(
             "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
             "chr1\t21\tsnp1\tT\tG\t.\tPASS\t.\n"
         )
         sr, sa = extract_variants(snp_vcf, genome, in_window=10)
-        assert sr.shape == (1, 4, 10) and sa.shape == (1, 4, 10)
+        assert sr.shape == (1, 10) and sa.shape == (1, 10)
+        assert sr.dtype.name == "uint8" and sa.dtype.name == "uint8"
+        # Opt-in one_hot=True returns [N, 4, in_window] int8 one-hot arrays
+        sr_oh, sa_oh = extract_variants(snp_vcf, genome, in_window=10, one_hot=True)
+        assert sr_oh.shape == (1, 4, 10) and sa_oh.shape == (1, 4, 10)
 
     def test_ref_mismatch_warns(self, genome, tmp_path):
         from gkmsvm.fasta import variant_sequences

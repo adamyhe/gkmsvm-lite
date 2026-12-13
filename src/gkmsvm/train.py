@@ -14,8 +14,8 @@ from gkmsvm.backend import (
     to_gpu,
     to_mlx,
 )
-from gkmsvm.codec import encode_codes, to_codes
-from gkmsvm.inputs import as_batch
+from gkmsvm.codec import encode_codes_batch, to_codes
+from gkmsvm.inputs import _uniform_or_lengths, as_batch
 from gkmsvm.svm import KERNEL_BUILDERS, GkmSVM, resolve_kernel_type
 
 # ---------------------------------------------------------------------------
@@ -1185,9 +1185,8 @@ def _to_codes(seqs, allow_other: bool = False):
         if len(seqs) == 0:
             raise ValueError("Sequence list must be non-empty")
         if isinstance(seqs[0], str):
-            seqs = [
-                encode_codes(s, allow_n=True, allow_other=allow_other) for s in seqs
-            ]
+            X, lens = encode_codes_batch(seqs, allow_n=True, allow_other=allow_other)
+            return X, _uniform_or_lengths(lens, X.shape)
         if isinstance(seqs[0], np.ndarray):
             return as_batch(list(seqs))
     raise TypeError(

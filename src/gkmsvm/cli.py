@@ -101,8 +101,9 @@ def _load_inputs(args: argparse.Namespace, path: str, default_length: int | None
     to --length (else default_length) when they differ; with
     --variable-length, padded with each record's length.
     """
-    from gkmsvm.codec import center_crop, encode_codes
+    from gkmsvm.codec import center_crop, encode_codes_batch
     from gkmsvm.fasta import read_fasta
+    from gkmsvm.inputs import _uniform_or_lengths
 
     if getattr(args, "genome", None):
         from gkmsvm.fasta import loci_sequences, read_loci
@@ -113,9 +114,11 @@ def _load_inputs(args: argparse.Namespace, path: str, default_length: int | None
         loci = read_loci(path)
         seqs, mask = loci_sequences(loci, args.genome, in_window=length)
         # Letters other than ACGT are N, read as A
-        X = np.zeros((len(seqs), length), dtype=np.uint8)
-        for i, s in enumerate(seqs):
-            X[i] = encode_codes(s, allow_other=True)
+        X = (
+            encode_codes_batch(seqs, allow_other=True)[0]
+            if seqs
+            else np.zeros((0, length), dtype=np.uint8)
+        )
         if (~mask).any():
             print(
                 f"Dropped {int((~mask).sum())} of {len(mask)} loci (chromosome missing "
@@ -128,15 +131,12 @@ def _load_inputs(args: argparse.Namespace, path: str, default_length: int | None
     names = [name for name, _ in records]
     seqs = [seq for _, seq in records]
 
-    def encode(s):
-        # N (and with --allow-other-bases any letter) reads as A, as in LS-GKM
-        return encode_codes(s, allow_n=True, allow_other=args.allow_other_bases)
-
     if getattr(args, "variable_length", False):
-        from gkmsvm.inputs import as_batch
-
-        X, lengths = as_batch([encode(s) for s in seqs])
-        return names, X, lengths, None
+        # N (and with --allow-other-bases any letter) reads as A, as in LS-GKM
+        X, lengths_arr = encode_codes_batch(
+            seqs, allow_n=True, allow_other=args.allow_other_bases
+        )
+        return names, X, _uniform_or_lengths(lengths_arr, X.shape), None
     lens = {len(s) for s in seqs}
     target = args.length
     if target is None and len(lens) > 1:
@@ -158,7 +158,8 @@ def _load_inputs(args: argparse.Namespace, path: str, default_length: int | None
             if hasattr(args, "variable_length"):
                 hint += ", or use records at their own lengths with --variable-length"
             _fail(f"{path}: {e}{hint}")
-    return names, np.stack([encode(s) for s in seqs]), None, None
+    X = encode_codes_batch(seqs, allow_n=True, allow_other=args.allow_other_bases)[0]
+    return names, X, None, None
 
 
 def _as_list(X, lengths):

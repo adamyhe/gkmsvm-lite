@@ -155,3 +155,34 @@ def test_allow_other_reads_letters_as_n():
     np.testing.assert_array_equal(got, one_hot_encode("ACNNNNGTN", allow_n=True))
     with pytest.raises(ValueError, match="allow_other"):
         one_hot_encode("ACRGT", allow_n=True)
+
+
+def test_pack_unpack_2bit_roundtrip():
+    from gkmsvm.codec import pack_2bit, unpack_2bit
+
+    rng = np.random.default_rng(123)
+    for L in (0, 1, 3, 4, 5, 19, 300):
+        codes = rng.integers(0, 4, size=(7, L), dtype=np.uint8)
+        packed = pack_2bit(codes)
+        assert packed.shape == (7, (L + 3) // 4)
+        assert packed.dtype == np.uint8
+        np.testing.assert_array_equal(unpack_2bit(packed, L), codes)
+
+
+def test_to_codes_fast_matches_argmax():
+    from gkmsvm.backend import cuda_available
+    from gkmsvm.codec import to_codes
+
+    rng = np.random.default_rng(12)
+    codes = rng.integers(0, 4, size=(16, 37), dtype=np.uint8)
+    for dtype in (np.float32, np.float64, np.int8, np.uint8):
+        ohe = np.eye(4, dtype=dtype)[codes].transpose(0, 2, 1).copy()
+        ohe[0, :, 5] = 0  # N column -> 0 (A)
+        expected = np.argmax(ohe, axis=1).astype(np.uint8)
+        np.testing.assert_array_equal(to_codes(ohe), expected)
+        if cuda_available():
+            import cupy as cp
+
+            got_g = to_codes(cp.asarray(ohe))
+            assert isinstance(got_g, cp.ndarray) and got_g.dtype == cp.uint8
+            np.testing.assert_array_equal(cp.asnumpy(got_g), expected)

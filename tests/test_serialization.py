@@ -77,6 +77,45 @@ class TestNpzRoundTrip:
         loaded = load_model(str(path))
         assert loaded.kernel_type == model.kernel_type
 
+    def test_2bit_storage_and_legacy_load(self, tmp_path):
+        """save_npz stores 2-bit packed SVs (including non-multiple-of-4 L)
+        and load_npz still reads legacy uncompressed uint8 npz files."""
+        import json
+
+        rng = np.random.default_rng(7)
+        sv_codes = rng.integers(0, 4, size=(6, 23), dtype=np.uint8)
+        model = GkmSVM(
+            support_sequences=sv_codes,
+            coefficients=rng.normal(size=6),
+            bias=0.1,
+            kernel_type="gkm_esttrunc",
+            kernel_params={"L": 7, "k": 5, "d": 3, "include_rc": True},
+        )
+        p2 = tmp_path / "v2.npz"
+        model.save(str(p2))
+        with np.load(p2, allow_pickle=False) as d:
+            assert "support_sequences_2bit" in d.files
+            assert d["support_sequences_2bit"].shape == (6, 6)  # ceil(23/4) == 6
+        loaded = load_model(str(p2))
+        np.testing.assert_array_equal(loaded.support_sequences, sv_codes)
+
+        # Legacy npz with raw uint8 support_sequences
+        p_leg = tmp_path / "legacy.npz"
+        meta = {
+            "bias": float(model.bias),
+            "svm_type": "c_svc",
+            "kernel_type": model.kernel_type,
+            "kernel_params": model._kernel_params,
+        }
+        np.savez(
+            p_leg,
+            support_sequences=sv_codes,
+            coefficients=model.coefficients,
+            metadata=np.void(json.dumps(meta).encode("utf-8")),
+        )
+        loaded_leg = load_model(str(p_leg))
+        np.testing.assert_array_equal(loaded_leg.support_sequences, sv_codes)
+
 
 class TestLsgkmRoundTrip:
     def test_save_load_txt(self, tmp_path):

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from gkmsvm.codec import one_hot_decode, one_hot_encode
+from gkmsvm.codec import encode_codes_batch, encode_one_hot_batch, one_hot_decode
 
 
 def _open_text_read(path: Path):
@@ -139,9 +139,10 @@ def extract_loci(
     chroms: list[str] | None = None,
     return_mask: bool = False,
     summit: bool = True,
+    one_hot: bool = False,
     **kwargs,
 ) -> tuple:
-    """Extract one-hot encoded sequences from genomic coordinates.
+    """Extract encoded sequences from genomic coordinates.
 
     Requires pyfaidx. Accepts BED/narrowPeak file paths, read_loci's columns
     or a DataFrame for loci, and FASTA path for sequences.
@@ -150,8 +151,7 @@ def extract_loci(
     where center is the narrowPeak summit (``read_loci``; a DataFrame's
     ``summit`` column) when ``summit`` and one is given, else the midpoint.
     Loci on chromosomes outside ``chroms`` or missing from ``sequences``, and
-    loci whose window runs off a chromosome end, are dropped. Bases other
-    than ACGT (N, IUPAC codes) encode as all-zero, scored as A.
+    loci whose window runs off a chromosome end, are dropped.
 
     Args:
         loci: BED/narrowPeak file path, or columns chrom, start, end and
@@ -164,23 +164,30 @@ def extract_loci(
             for each locus kept. ``loci[mask]`` lines up with the returned
             sequences.
         summit: Center windows on the summit when the loci give one.
+        one_hot: If False (default), return compact ``[N, in_window]`` uint8
+            base codes (A=0, C=1, G=2, T=3; N/other as A=0). If True, return
+            ``[N, 4, in_window]`` int8 one-hot arrays (N/other as all-zero)
+            for interop with external packages.
 
     Returns:
         ``(sequences_array,)``, or ``(sequences_array, mask)`` when
-        ``return_mask`` is True; sequences_array is [N, 4, in_window] int8.
+        ``return_mask`` is True.
     """
     seqs, mask = loci_sequences(
         loci, sequences, in_window=in_window, chroms=chroms, summit=summit
     )
-    # Letters other than ACGT encode as all-zero (N)
-    results = [
-        one_hot_encode(seq, dtype=np.int8, allow_n=True, allow_other=True)
-        for seq in seqs
-    ]
-    if results:
-        X = np.ascontiguousarray(np.stack(results))
+    if one_hot:
+        if seqs:
+            X = encode_one_hot_batch(
+                seqs, dtype=np.int8, allow_n=True, allow_other=True
+            )[0]
+        else:
+            X = np.zeros((0, 4, in_window), dtype=np.int8)
     else:
-        X = np.zeros((0, 4, in_window), dtype=np.int8)
+        if seqs:
+            X = encode_codes_batch(seqs, allow_other=True)[0]
+        else:
+            X = np.zeros((0, in_window), dtype=np.uint8)
 
     return (X, mask) if return_mask else (X,)
 
@@ -444,12 +451,14 @@ def extract_variants(
     chroms: list[str] | None = None,
     check_ref: bool = True,
     return_mask: bool = False,
+    one_hot: bool = False,
 ):
     """Extract centered REF and ALT sequences for VCF/TSV variants.
 
-    When all variants are SNPs/MNPs (same length), returns ``[N, 4, in_window]``
-    int8 one-hot arrays; when indels are present, returns lists of DNA strings
-    (directly accepted by ``model.score_variants(ref, alt)``).
+    When all variants are SNPs/MNPs (same length), returns ``[N, in_window]``
+    uint8 base codes by default (or ``[N, 4, in_window]`` int8 one-hot arrays
+    when ``one_hot=True``); when indels are present, returns lists of DNA
+    strings (directly accepted by ``model.score_variants(ref, alt)``).
     """
     ref_seqs, alt_seqs, _, mask = variant_sequences(
         variants, genome, in_window=in_window, chroms=chroms, check_ref=check_ref
@@ -458,24 +467,21 @@ def extract_variants(
     if has_indel:
         out = (ref_seqs, alt_seqs)
     elif ref_seqs:
-        ref_arr = np.ascontiguousarray(
-            np.stack(
-                [
-                    one_hot_encode(s, dtype=np.int8, allow_n=True, allow_other=True)
-                    for s in ref_seqs
-                ]
-            )
-        )
-        alt_arr = np.ascontiguousarray(
-            np.stack(
-                [
-                    one_hot_encode(s, dtype=np.int8, allow_n=True, allow_other=True)
-                    for s in alt_seqs
-                ]
-            )
-        )
+        if one_hot:
+            ref_arr = encode_one_hot_batch(
+                ref_seqs, dtype=np.int8, allow_n=True, allow_other=True
+            )[0]
+            alt_arr = encode_one_hot_batch(
+                alt_seqs, dtype=np.int8, allow_n=True, allow_other=True
+            )[0]
+        else:
+            ref_arr = encode_codes_batch(ref_seqs, allow_other=True)[0]
+            alt_arr = encode_codes_batch(alt_seqs, allow_other=True)[0]
         out = (ref_arr, alt_arr)
-    else:
+    elif one_hot:
         empty = np.zeros((0, 4, in_window), dtype=np.int8)
+        out = (empty, empty.copy())
+    else:
+        empty = np.zeros((0, in_window), dtype=np.uint8)
         out = (empty, empty.copy())
     return (*out, mask) if return_mask else out
