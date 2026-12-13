@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gkmsvm-lite"
-version = "0.3.0"
+version = "0.3.1"
 description = "Gapped k-mer SVMs for DNA sequence classification and regression"
 readme = "README.md"
 license = "MIT"
@@ -44,26 +44,32 @@ gkmsvm = "gkmsvm.cli:main"
 
 [project.optional-dependencies]
 gpu = [
-    "cupy-cuda12x[ctk]>=12.0",
+    "cupy-cuda12x>=14.0",
+    "cuda-toolkit[cudart,nvrtc]==12.*",
 ]
 mlx = [
     "mlx>=0.10.0",
 ]
 examples = [
-    "jupyter",
+    "jupyterlab",
     "matplotlib",
     "pandas",
-    "scipy",
     "modisco>=2.5",
-    "h5py",
-    "openpyxl",
-    "figwig>=0.1.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest",
     "pytest-cov",
+]
+benchmarks = [
+    "matplotlib",
+    "pandas",
+    "h5py",
+    "openpyxl",
+    "figwig>=0.1.0",
+    "nbconvert",
+    "ipykernel",
 ]
 
 [tool.setuptools.packages.find]
