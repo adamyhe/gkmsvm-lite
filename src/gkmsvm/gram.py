@@ -61,7 +61,7 @@ def compute_gram(
         Y = X
     N = X.shape[0]
     M = Y.shape[0]
-    gram = np.zeros((N, M), dtype=np.float64) if out is None else out
+    gram = np.empty((N, M), dtype=np.float64) if out is None else out
 
     # Tiles come from the base kernel's packed path (the base of -t 3/-t 5,
     # then finish() applies the RBF)
@@ -73,11 +73,27 @@ def compute_gram(
     txp = np if xp is not np and is_mlx(X) else xp
 
     def tile_float(a):
-        return to_cpu(a).astype(np.float64) if txp is np else a.astype(float_dtype(a))
+        return (
+            to_cpu(a).astype(np.float64, copy=False)
+            if txp is np
+            else a.astype(float_dtype(a), copy=False)
+        )
+
+    def _finish_inplace(tile):
+        if kernel is base:
+            return tile
+        if hasattr(kernel, "gamma") and not is_mlx(tile):
+            tile -= 1.0
+            tile *= kernel.gamma
+            txp.exp(tile, out=tile)
+            return tile
+        return kernel.finish(tile)
 
     if base.normalize:
         diag_x = tile_float(base.raw_diag_packed(bx, bx_rc))
         diag_y = diag_x if symmetric else tile_float(base.raw_diag_packed(by, by_rc))
+        inv_x = 1.0 / txp.sqrt(txp.clip(diag_x, 1e-20, None))
+        inv_y = inv_x if symmetric else 1.0 / txp.sqrt(txp.clip(diag_y, 1e-20, None))
 
     from gkmsvm.kernels import lmer_index
 
@@ -92,9 +108,9 @@ def compute_gram(
             tile = index.pairwise(bx[r:e], r if symmetric and not mlx else None)[:, c:]
             tile = tile_float(tile)
             if base.normalize:
-                norm = txp.sqrt(diag_x[r:e, None] * diag_y[c:][None, :])
-                tile = tile / txp.clip(norm, 1e-10, None)
-            tile = to_cpu(kernel.finish(tile))
+                tile *= inv_x[r:e, None]
+                tile *= inv_y[c:][None, :]
+            tile = to_cpu(_finish_inplace(tile))
             if not symmetric:
                 gram[r:e] = tile
                 continue
@@ -135,11 +151,9 @@ def compute_gram(
             )
         )
         if base.normalize:
-            norm = txp.sqrt(
-                diag_x[r_start:r_end, None] * diag_y[c_start:c_end][None, :]
-            )
-            tile = tile / txp.clip(norm, 1e-10, None)
-        tile = kernel.finish(tile)
+            tile *= inv_x[r_start:r_end, None]
+            tile *= inv_y[c_start:c_end][None, :]
+        tile = _finish_inplace(tile)
 
         tile_np = to_cpu(tile)
         gram[r_start:r_end, c_start:c_end] = tile_np

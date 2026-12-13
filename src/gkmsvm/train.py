@@ -414,9 +414,14 @@ def cross_val_gkmsvm(
                 random_state=random_state,
             )
             len_va = None if lengths is None else lengths[va]
+            if is_mlx(X_tr):
+                model.mlx()
+            elif get_array_module(X_tr) is not np:
+                model.cuda()
             preds[va] = to_cpu(model(X_cpu[va], lengths=len_va)).ravel()
             folds[va] = fold_idx
             if return_models:
+                model.cpu()
                 models.append(model)
 
     y_bin = (y > 0).astype(int)
@@ -577,9 +582,14 @@ def cross_val_gkmsvr(
                 random_state=random_state,
             )
             len_va = None if lengths is None else lengths[va]
+            if is_mlx(X_tr):
+                model.mlx()
+            elif get_array_module(X_tr) is not np:
+                model.cuda()
             preds[va] = to_cpu(model(X_cpu[va], lengths=len_va)).ravel()
             folds[va] = fold_idx
             if return_models:
+                model.cpu()
                 models.append(model)
 
     def _pearson(a, b):
@@ -934,15 +944,6 @@ def _fit_nystrom(
         X_landmarks = X_cpu[landmark_idx]
 
     lm_lengths = None if lengths is None else lengths[landmark_idx]
-    K_mm = np.empty((m, m), dtype=np.float64)
-    compute_gram(
-        kernel,
-        X_landmarks,
-        chunk_size=chunk_size,
-        verbose=verbose,
-        out=K_mm,
-        lengths=lm_lengths,
-    )
     K_nm = np.empty((N, m), dtype=np.float64)
     compute_gram(
         kernel,
@@ -954,15 +955,51 @@ def _fit_nystrom(
         lengths=lengths,
         y_lengths=lm_lengths,
     )
+    # K_mm is already the landmark submatrix of K_nm (no second Gram build)
+    sub = K_nm[landmark_idx]
+    K_mm = 0.5 * (sub + sub.T)
+    del sub
 
-    # Transform M = U_r Lambda_r^{-1/2} over well-conditioned eigenpairs of K_mm
-    eigenvalues, U = np.linalg.eigh(K_mm)
-    valid = eigenvalues > max(1e-10, eigenvalues.max() * 1e-8)
-    if verbose:
-        print(f"Effective rank: {int(valid.sum())}/{m}")
-    M = U[:, valid] / np.sqrt(eigenvalues[valid])[None, :]
-    features = K_nm @ M
-    del K_nm, K_mm, U
+    # Prefer Cholesky + in-place right-side triangular solve Z L^T = K_nm
+    # (3x faster than eigh and overwrites K_nm in-place with zero extra N x m
+    # allocation); fall back to eigh for indefinite or ill-conditioned K_mm.
+    from scipy.linalg import LinAlgError, cholesky, solve_triangular
+
+    L = None
+    try:
+        L_cand = cholesky(K_mm, lower=True, overwrite_a=False, check_finite=False)
+        diag_sq = np.diag(L_cand) ** 2
+        if diag_sq.min() > max(1e-10, float(K_mm.diagonal().max()) * 1e-8):
+            L = L_cand
+    except LinAlgError:
+        pass
+
+    if L is not None:
+        del K_mm
+        if verbose:
+            print(f"Effective rank: {m}/{m} (Cholesky)")
+        # K_nm is C-contiguous (N, m), so K_nm.T is Fortran-contiguous (m, N):
+        # solve_triangular overwrites K_nm in place with Z = K_nm @ L^{-T}
+        solve_triangular(
+            L, K_nm.T, lower=True, overwrite_b=True, check_finite=False
+        )
+        features = K_nm
+        M = None
+    else:
+        eigenvalues, U = np.linalg.eigh(K_mm)
+        del K_mm
+        valid = eigenvalues > max(1e-10, eigenvalues.max() * 1e-8)
+        r = int(valid.sum())
+        if verbose:
+            print(f"Effective rank: {r}/{m} (eigh)")
+        M = U[:, valid] / np.sqrt(eigenvalues[valid])[None, :]
+        del U
+        # Overwrite K_nm[:, :r] in row chunks to avoid a second N x m buffer
+        row_chunk = max(1, 64_000_000 // max(1, 8 * m))
+        for s in range(0, N, row_chunk):
+            e = min(s + row_chunk, N)
+            K_nm[s:e, :r] = K_nm[s:e] @ M
+        features = K_nm if r == m else np.ascontiguousarray(K_nm[:, :r])
 
     lin_max_iter = min(max_iter, 50_000)
     if epsilon is not None:
@@ -993,10 +1030,13 @@ def _fit_nystrom(
         clf.fit(features, y)
         w = clf.coef_[0]
     bias = float(clf.intercept_[0])
-    del features
+    del features, K_nm
 
-    # Project linear weights back onto the m landmark sequences: c = M @ w
-    c = M @ w
+    # Project linear weights back onto the m landmark sequences
+    if L is not None:
+        c = solve_triangular(L.T, w, lower=False, check_finite=False)
+    else:
+        c = M @ w
     keep = np.abs(c) > 1e-12
     if not keep.any():
         keep[0] = True

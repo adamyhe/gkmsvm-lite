@@ -151,7 +151,7 @@ def _query_impact_cpu(
     floor = np.exp(-gamma) if rbf else 0.0
     out = np.zeros(n)
     for task in prange(n_tasks):
-        acc = np.zeros(S)
+        acc = np.zeros(S if rbf else 1)
         delta = np.zeros(S)
         for b in range(task, n, n_tasks):
             wr = wx[min(np.int64(b), wx.shape[0] - 1)]
@@ -161,13 +161,21 @@ def _query_impact_cpu(
                 a = bx[n + b, i]
                 ar = wr[i] if wr.shape[0] > 0 else 1.0
                 aa = wa[i] if wa.shape[0] > 0 else 1.0
-                _add_window(acc, r, ar, offsets, ids, vals, masks, weights, n_lmers)
                 if r != a or ar != aa:
-                    _add_window(
-                        delta, r, -ar, offsets, ids, vals, masks, weights, n_lmers
-                    )
+                    if rbf:
+                        _add_window_both(
+                            acc, delta, r, ar, offsets, ids, vals, masks, weights, n_lmers
+                        )
+                    else:
+                        _add_window(
+                            delta, r, -ar, offsets, ids, vals, masks, weights, n_lmers
+                        )
                     _add_window(
                         delta, a, aa, offsets, ids, vals, masks, weights, n_lmers
+                    )
+                elif rbf:
+                    _add_window(
+                        acc, r, ar, offsets, ids, vals, masks, weights, n_lmers
                     )
             scale = inv_dr[b]
             total = 0.0
@@ -185,7 +193,8 @@ def _query_impact_cpu(
                         )
                     total += coef[j] * dk
                     delta[j] = 0.0
-                acc[j] = 0.0
+                if rbf:
+                    acc[j] = 0.0
             out[b] = total
     return out
 
@@ -381,3 +390,31 @@ def _query_mutants_cpu(
                 out[v, p, b] = total - ref_score[b]
             d_old[:] = 0.0
     return out
+
+
+@njit(parallel=True, cache=True)
+def _combine_metal_counts_cpu(counts, table, out, b0):
+    """Combine Metal int32 per-level counts [n_lev, nb, S] into out[b0:b0+nb]."""
+    n_lev, nb, S = counts.shape
+    for b in prange(nb):
+        row = out[b0 + b]
+        for m in range(n_lev):
+            wt = table[m]
+            c_m = counts[m, b]
+            for s in range(S):
+                row[s] += wt * c_m[s]
+
+
+@njit(parallel=True, cache=True)
+def _combine_metal_counts_w_cpu(lo, hi, table, out, b0):
+    """Combine Metal 64-bit split uint32 counts (lo, hi) [n_lev, nb, S] into out."""
+    n_lev, nb, S = lo.shape
+    for b in prange(nb):
+        row = out[b0 + b]
+        for m in range(n_lev):
+            wt = table[m]
+            lo_m = lo[m, b]
+            hi_m = hi[m, b]
+            for s in range(S):
+                val = (np.uint64(hi_m[s]) << np.uint64(32)) | np.uint64(lo_m[s])
+                row[s] += wt * np.float64(val)

@@ -159,21 +159,31 @@ def _dense_V(offsets, ids, vals, wT, out):
     B = wT.shape[1]
     weighted = vals.shape[0] > 0
     block = 4096
+    tile_k = 32
     for c in prange((n_lmers + block - 1) // block):
-        acc = np.empty(B)
-        for v in range(c * block, min(n_lmers, (c + 1) * block)):
-            acc[:] = 0.0
-            for e in range(offsets[v], offsets[v + 1]):
-                ws = wT[ids[e]]
-                if weighted:
-                    x = float(vals[e])
-                    for b in range(B):
-                        acc[b] += ws[b] * x
-                else:
-                    for b in range(B):
-                        acc[b] += ws[b]
+        tile = np.empty((tile_k, B))
+        v_start = c * block
+        v_end = min(n_lmers, v_start + block)
+        for v0 in range(v_start, v_end, tile_k):
+            nv = min(tile_k, v_end - v0)
+            for dv in range(nv):
+                v = v0 + dv
+                row = tile[dv]
+                for b in range(B):
+                    row[b] = 0.0
+                for e in range(offsets[v], offsets[v + 1]):
+                    ws = wT[ids[e]]
+                    if weighted:
+                        x = float(vals[e])
+                        for b in range(B):
+                            row[b] += ws[b] * x
+                    else:
+                        for b in range(B):
+                            row[b] += ws[b]
+            # Row-major flush avoids power-of-2 cache-set thrashing on out[b, v]
             for b in range(B):
-                out[b, v] = acc[b]
+                for dv in range(nv):
+                    out[b, v0 + dv] = tile[dv, b]
 
 
 @njit(parallel=True, cache=True, fastmath=True)

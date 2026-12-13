@@ -581,7 +581,9 @@ _METAL_IMPACT = """
     uint wx_stride = (uint)params[7];
     float gamma = fparams[0], floor_ = fparams[1];
     threadgroup float red[32];
-    uint sbase = g * 3 * S, n_items = W * n_masks;
+    uint n_bufs = rbf ? 3u : 2u;
+    uint off_rd = rbf ? S : 0u, off_ad = rbf ? 2u * S : S;
+    uint sbase = g * n_bufs * S, n_items = W * n_masks;
     for (uint b = g; b < B; b += G) {
         for (uint it = tid; it < n_items; it += nt) {
             uint i = it / n_masks, t = it - i * n_masks;
@@ -589,12 +591,13 @@ _METAL_IMPACT = """
             float ar = weighted ? (float)wxr[b * wx_stride + i] : 1.0f;
             float aa = weighted ? (float)wxa[b * wx_stride + i] : 1.0f;
             bool diff = r != a || ar != aa;
+            if (!diff && !rbf) continue;
             float wt = weights[t];
             for (uint pass = 0; pass < (diff ? 2u : 1u); pass++) {
                 uint v = (pass ? a : r) ^ masks[t];
                 if (v >= n_lmers) continue;  // padding window
                 float w = wt * (pass ? aa : ar);
-                uint base = sbase + (pass ? 2 * S : diff ? S : 0);
+                uint base = sbase + (pass ? off_ad : diff ? off_rd : 0u);
                 for (int e = offsets[v]; e < offsets[v + 1]; e++)
                     atomic_fetch_add_explicit(&scratch[base + ids[e]],
                         weighted ? w * (float)vals[e] : w, memory_order_relaxed);
@@ -603,18 +606,22 @@ _METAL_IMPACT = """
         threadgroup_barrier(mem_flags::mem_device);
         float dr = inv_dr[b], acc = 0.0f;
         for (uint s = tid; s < S; s += nt) {
-            float same = atomic_load_explicit(&scratch[sbase + s],
-                                              memory_order_relaxed);
-            float rd = atomic_load_explicit(&scratch[sbase + S + s],
+            float same = 0.0f;
+            if (rbf) {
+                same = atomic_load_explicit(&scratch[sbase + s],
                                             memory_order_relaxed);
-            float ad = atomic_load_explicit(&scratch[sbase + 2 * S + s],
+                if (same != 0.0f)
+                    atomic_store_explicit(&scratch[sbase + s], 0.0f,
+                                          memory_order_relaxed);
+            }
+            float rd = atomic_load_explicit(&scratch[sbase + off_rd + s],
                                             memory_order_relaxed);
-            if (same != 0.0f)
-                atomic_store_explicit(&scratch[sbase + s], 0.0f, memory_order_relaxed);
+            float ad = atomic_load_explicit(&scratch[sbase + off_ad + s],
+                                            memory_order_relaxed);
             if (rd != 0.0f || ad != 0.0f) {
-                atomic_store_explicit(&scratch[sbase + S + s], 0.0f,
+                atomic_store_explicit(&scratch[sbase + off_rd + s], 0.0f,
                                       memory_order_relaxed);
-                atomic_store_explicit(&scratch[sbase + 2 * S + s], 0.0f,
+                atomic_store_explicit(&scratch[sbase + off_ad + s], 0.0f,
                                       memory_order_relaxed);
                 float k = same + rd, dk = ad - rd, z = dr * inv_ds[s];
                 dk *= z;

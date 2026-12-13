@@ -129,20 +129,31 @@ def mutation_impact(
         xp = get_array_module(r)
         n = r.shape[0]
         both = xp.concatenate([r, a])
-        # One call for both alleles (the masked join builds its SV index once)
-        bx, bx_rc = base.pack_both(
-            both,
-            _joint_lengths(
-                L, (n, _rows(ref_lengths, s, bs)), (n, _rows(alt_lengths, s, bs))
-            ),
+        # Pack both alleles together; only ref needs RC (for ref self-norm)
+        joint_lens = _joint_lengths(
+            L, (n, _rows(ref_lengths, s, bs)), (n, _rows(alt_lengths, s, bs))
         )
-        diag_r = base.raw_diag_packed(bx[:n], None if bx_rc is None else bx_rc[:n])
+        bx = base.pack(both, joint_lens)
+        if base.normalize:
+            if base.include_rc:
+                from gkmsvm.kernels.packed import _rc_windows
+
+                if device_of(bx) == "mlx":
+                    import mlx.core as mx
+
+                    bx_rc_r = mx.array(_rc_windows(np.asarray(bx[:n]), base.l))
+                else:
+                    bx_rc_r = _rc_windows(bx[:n], base.l)
+            else:
+                bx_rc_r = None
+            diag_r = base.raw_diag_packed(bx[:n], bx_rc_r)
+        else:
+            diag_r = None
         table = model._lmer_table_for(xp)
         if table is not None:
             # Non-RBF: linear in the SVs, so sum_s coef_s dK_raw / sqrt(K(sv, sv))
             # is the l-mer table's alt minus ref (the table holds the SV norms)
-            raw = model._table_raw(bx, table)
-            dk = raw[n:] - raw[:n]
+            dk = model._table_raw_diff(bx, table)
             if base.normalize:
                 dk = dk / xp.sqrt(xp.clip(diag_r.astype(dk.dtype), 1e-10, None))
             parts.append(to_cpu(dk)[:, None])

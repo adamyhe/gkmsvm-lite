@@ -15,7 +15,7 @@ from gkmsvm.backend import float_dtype, get_array_module, is_mlx, to_cpu
 from gkmsvm.inputs import _per_position, _progress, _rows, _short_rows, as_batch
 from gkmsvm.kernels.packed import PAD_WINDOW, device_of
 from gkmsvm.kernels.rbf import RbfKernel
-from gkmsvm.svm import GkmSVM
+from gkmsvm.svm import GkmSVM, _normalized_dot
 
 
 def ism(
@@ -81,14 +81,13 @@ def _ism_packed(model, x, lengths=None):
     xp = get_array_module(x)
     B, L = x.shape[0], x.shape[-1]
     base = model.kernel.base
-    W = L - base.l + 1
     S = model.num_support_vectors
     # A table exists only for non-RBF kernels
     table = model._lmer_table_for(xp)
     # Sequences per block: the mutant windows stay near _BLOCK_BYTES, and the
     # [rows, S] kernel values within _MAX_SCORE_BYTES (the reference rows for
     # the index path, those and a block of positions' mutants otherwise)
-    rows = _BLOCK_BYTES // (8 * L * W * 4)
+    rows = _BLOCK_BYTES // (8 * L * base.l * 4)
     if table is not None:
         fn = _ism_table
     elif model._sv_index() is not None:
@@ -173,7 +172,27 @@ def _ism_index(model, x, _table=None, lengths=None):
         bx = np.ascontiguousarray(to_cpu(bx))
         coef = to_cpu(coef)
     ref = index.pairwise(bx)  # [B, S], on the device mutants() runs on
-    ref_score = index.reduce(bx, inv_dx, inv_ds, coef, gamma) if host else None
+    if host:
+        diag_x_arr = (
+            to_cpu(diag_ref).astype(np.float64)
+            if base.normalize
+            else np.ones(1, dtype=np.float64)
+        )
+        diag_sv_arr = (
+            to_cpu(model._sv_diag()).astype(np.float64)
+            if base.normalize
+            else np.ones(1, dtype=np.float64)
+        )
+        ref_score = _normalized_dot(
+            np.ascontiguousarray(ref, dtype=np.float64),
+            diag_x_arr,
+            diag_sv_arr,
+            bool(base.normalize),
+            np.ascontiguousarray(coef, dtype=np.float64),
+            float(gamma),
+        )
+    else:
+        ref_score = None
     out = index.mutants(
         old,
         new,

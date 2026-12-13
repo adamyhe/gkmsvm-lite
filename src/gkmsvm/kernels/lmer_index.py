@@ -26,6 +26,8 @@ import numpy as np
 
 from gkmsvm.backend import to_cpu
 from gkmsvm.kernels.lmer_index_cpu import (
+    _combine_metal_counts_cpu,
+    _combine_metal_counts_w_cpu,
     _counting_sort,
     _query_cpu,
     _query_impact_cpu,
@@ -845,19 +847,18 @@ class LmerIndex:
 
         def finish():
             out = np.zeros((B, self.S), dtype=np.float64)
+            table_f64 = np.ascontiguousarray(self.table[:n_lev], dtype=np.float64)
             for w0 in range(0, B, wave):
                 outs = first if w0 == 0 else start(w0)
                 for b0, nb, o in outs:
+                    mx.eval(o)
                     if weighted:
-                        lo, hi = o
-                        counts = (np.array(hi).astype(np.uint64) << np.uint64(32)) | (
-                            np.array(lo).astype(np.uint64)
-                        )
+                        lo = np.asarray(o[0]).reshape(n_lev, nb, self.S)
+                        hi = np.asarray(o[1]).reshape(n_lev, nb, self.S)
+                        _combine_metal_counts_w_cpu(lo, hi, table_f64, out, b0)
                     else:
-                        counts = np.array(o[0])
-                    counts = counts.reshape(n_lev, nb, self.S)
-                    for m in range(n_lev):
-                        out[b0 : b0 + nb] += self.table[m] * counts[m].astype(np.float64)
+                        counts = np.asarray(o[0]).reshape(n_lev, nb, self.S)
+                        _combine_metal_counts_cpu(counts, table_f64, out, b0)
             return out
 
         return finish
@@ -988,7 +989,7 @@ class LmerIndex:
                 template=[],
                 grid=(G * _METAL_QUERY_THREADS, 1, 1),
                 threadgroup=(_METAL_QUERY_THREADS, 1, 1),
-                output_shapes=[(3 * G * self.S,), (nb,)],
+                output_shapes=[((3 if rbf else 2) * G * self.S,), (nb,)],
                 output_dtypes=[mx.float32, mx.float32],
                 init_value=0,
             )

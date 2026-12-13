@@ -786,7 +786,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_input_arg(p)
     p.add_argument("-o", "--output", default=None, help="Output TSV (default: stdout).")
     p.add_argument(
-        "--batch-size", type=int, default=100, help="Batch size (default: 100)."
+        "--batch-size", type=int, default=None, help="Batch size (default: auto)."
     )
     p.add_argument(
         "--no-header",

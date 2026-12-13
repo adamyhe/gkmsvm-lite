@@ -170,7 +170,8 @@ def _metal_fold(
     packed_x = np.ascontiguousarray(packed_x)
 
     def finish():
-        p = np.array(part).reshape(n_slices, B, W, 4, 16)
+        mx.eval(part)
+        p = np.asarray(part).reshape(n_slices, B, W, 4, 16)
         return _fold_windows(packed_x, p, inv_dx, l, seqlen)
 
     if defer:
@@ -187,17 +188,15 @@ def _fold_windows(packed_x, part, inv_dx, l, seqlen):
     n_slices, B, W = part.shape[:3]
     out = np.zeros((B, 4, seqlen))
     for b in prange(B):
-        for i in range(W):
-            u = packed_x[b, i]
-            if u == PAD_WINDOW:
-                continue
-            for k in range(l):
-                uk = (u >> np.uint32(2 * k)) & np.uint32(3)
-                for d in range(4):
-                    acc = 0.0
-                    for c in range(n_slices):
-                        acc += part[c, b, i, d, k]
-                    out[b, int(uk ^ np.uint32(d)), i + k] += acc
+        for c in range(n_slices):
+            for i in range(W):
+                u = packed_x[b, i]
+                if u == PAD_WINDOW:
+                    continue
+                for k in range(l):
+                    uk = (u >> np.uint32(2 * k)) & np.uint32(3)
+                    for d in range(4):
+                        out[b, int(uk ^ np.uint32(d)), i + k] += part[c, b, i, d, k]
         out[b] *= inv_dx[b]
     return out
 

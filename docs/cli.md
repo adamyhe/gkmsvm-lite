@@ -37,7 +37,7 @@ gkmsvm predict -m model.npz -i sequences.fa -o scores.tsv --device cuda
 | `-m`, `--model` | Model file (`.npz` or `.model.txt[.gz]`) |
 | `-i`, `--input` | Input FASTA file |
 | `-o`, `--output` | Output TSV (default: stdout) |
-| `--batch-size` | Batch size (default: 100) |
+| `--batch-size` | Batch size (default: auto) |
 | `--no-header` | Omit TSV header line |
 | `--device` | `auto`, `cpu`, `cuda`, or `mlx` (default: auto) |
 

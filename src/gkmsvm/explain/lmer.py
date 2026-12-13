@@ -163,29 +163,9 @@ def _explain_lmer(
         inv_dx = _inv_dx(base, packed_x, packed_x_rc)
         B_b, W = packed_x.shape
         n_split = max(1, min(W, -(-numba.get_num_threads() // B_b)))
-        jobs = []
-        if index is None:
-            jobs.append((slice(None), V, None))
-        else:
-            if split is not None:
-                w = split.weights(packed_x, inv_dx, coef, inv_ds, gamma)
-            else:
-                w = _rbf_weights(index, packed_x, inv_dx, coef, inv_ds, gamma)
-            visits = int(np.count_nonzero(packed_x != PAD_WINDOW)) * len(masks)
-            if _use_dense_V(index, visits, B_b, l, "metal" if metal else "cpu"):
-                # Rows in blocks of at most _DENSE_V_BYTES of V (float32 for
-                # Metal, built so: no conversion pass before the upload)
-                dtype = np.float32 if metal else np.float64
-                rows = max(1, _DENSE_V_BYTES // (np.dtype(dtype).itemsize * 4**l))
-                wT = np.ascontiguousarray(w.T)
-                for r0 in range(0, B_b, rows):
-                    r = slice(r0, min(B_b, r0 + rows))
-                    Vb = np.empty((r.stop - r0, 4**l), dtype=dtype)
-                    _dense_V(index.offsets, index.ids, index.vals, wT[:, r], Vb)
-                    jobs.append((r, Vb, None))
-            else:
-                jobs.append((slice(None), None, w))
-        for r, Vr, w in jobs:
+
+        def _dispatch(r, Vr, w_sub):
+            nonlocal pending
             wr = wx if wx.shape[0] == 1 else wx[r]
             if metal:
                 job = _explain_lmer_metal(
@@ -193,7 +173,7 @@ def _explain_lmer(
                     inv_dx[r],
                     Vr,
                     index,
-                    w,
+                    w_sub,
                     masks,
                     levels,
                     table_a,
@@ -231,7 +211,7 @@ def _explain_lmer(
                         inv_dx,
                         index.offsets,
                         index.ids,
-                        np.ascontiguousarray(w),
+                        np.ascontiguousarray(w_sub),
                         masks,
                         levels,
                         table_a,
@@ -244,6 +224,34 @@ def _explain_lmer(
                         index.vals,
                     )
                 )
+
+        if index is None:
+            _dispatch(slice(None), V, None)
+        else:
+            if split is not None:
+                w = split.weights(packed_x, inv_dx, coef, inv_ds, gamma)
+            else:
+                w = _rbf_weights(index, packed_x, inv_dx, coef, inv_ds, gamma)
+            n_valid = (
+                packed_x.size
+                if lengths is None
+                else int(np.count_nonzero(packed_x != PAD_WINDOW))
+            )
+            visits = n_valid * len(masks)
+            if _use_dense_V(index, visits, B_b, l, "metal" if metal else "cpu"):
+                # Stream blocks of at most _DENSE_V_BYTES (float32 for Metal)
+                # so peak V memory stays bounded and Metal overlaps block k
+                # with block k+1's _dense_V build
+                dtype = np.float32 if metal else np.float64
+                rows = max(1, _DENSE_V_BYTES // (np.dtype(dtype).itemsize * 4**l))
+                wT = np.ascontiguousarray(w.T)
+                for r0 in range(0, B_b, rows):
+                    r = slice(r0, min(B_b, r0 + rows))
+                    Vb = np.empty((r.stop - r0, 4**l), dtype=dtype)
+                    _dense_V(index.offsets, index.ids, index.vals, wT[:, r], Vb)
+                    _dispatch(r, Vb, None)
+            else:
+                _dispatch(slice(None), None, w)
     parts.extend(f() for f in pending)
     return np.concatenate(parts)
 
@@ -283,7 +291,10 @@ def _explain_lmer_cuda(
         offsets, ids, _, _, vals = index._arrays("cuda")
         coef_d = cp.asarray(coef)
         inv_ds_d = cp.asarray(inv_ds)
-    masks, levels = cp.asarray(masks), cp.asarray(levels)
+    mask_key = ("explain_masks_cuda", l, len(masks))
+    if mask_key not in c:
+        c[mask_key] = (cp.asarray(masks), cp.asarray(levels))
+    masks, levels = c[mask_key]
     table_a = cp.asarray(table_a, dtype=cp.float64)
     table_b = cp.asarray(table_b, dtype=cp.float64)
 
@@ -297,7 +308,12 @@ def _explain_lmer_cuda(
         if index is not None:
             w = _rbf_weights(index, packed_x, inv_dx, coef_d, inv_ds_d, gamma)
             B_b = len(packed_x)
-            visits = int(cp.count_nonzero(packed_x != PAD_WINDOW)) * len(masks)
+            n_valid = (
+                packed_x.size
+                if lengths is None
+                else int(cp.count_nonzero(packed_x != PAD_WINDOW))
+            )
+            visits = n_valid * len(masks)
             if _use_dense_V(index, visits, B_b, l, "cuda"):
                 rows = max(1, _DENSE_V_BYTES // (8 * 4**l))
                 wT = cp.ascontiguousarray(w.T)
