@@ -70,9 +70,9 @@ fi
 # uv, not pip (it also ignores pip.conf and PIP_* settings)
 conda run -n "$LITE_ENV" which uv >/dev/null 2>&1 \
     || $CONDA install -n "$LITE_ENV" -c conda-forge uv -y
-EXTRAS="examples"
-[[ "$DEVICE" == "cuda" ]] && EXTRAS="examples,gpu"
-conda run -n "$LITE_ENV" uv pip install --quiet -e "$REPO[$EXTRAS]"
+PKG="$REPO"
+[[ "$DEVICE" == "cuda" ]] && PKG="$REPO[gpu]"
+conda run -n "$LITE_ENV" uv pip install --quiet -e "$PKG" --group "$REPO/pyproject.toml:benchmarks"
 
 if [[ "$DEVICE" == "cuda" ]] && \
    ! conda run -n "$LITE_ENV" python -c "import cupy; cupy.cuda.Device(0).compute_capability" 2>/dev/null; then

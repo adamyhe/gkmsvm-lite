@@ -78,6 +78,8 @@ import pandas as pd
 from scipy.stats import pearsonr, spearmanr
 from sklearn.metrics import average_precision_score, roc_auc_score
 
+from gkmsvm.backend import to_cpu
+
 WORK_DIR = os.environ.get("DART_WORK_DIR", "")
 
 CELL_LINES = ["GM12878", "H1ESC", "HEPG2", "IMR90", "K562"]
@@ -118,7 +120,7 @@ def _score_sequences(
     model, seqs_ohe: np.ndarray, batch_size: int, device: str, verbose: bool = True
 ) -> np.ndarray:
     """Score [N, 4, L] one-hot sequences, return [N] scores."""
-    return model(seqs_ohe, batch_size=batch_size, verbose=verbose).flatten()
+    return to_cpu(model(seqs_ohe, batch_size=batch_size, verbose=verbose)).flatten()
 
 
 def _h5_to_channels_first(seqs_h5: np.ndarray) -> np.ndarray:
@@ -459,12 +461,14 @@ def _vep_gkmexplain(
     print(f"  [gkmexplain] Center-cropped {a1_seqs.shape[2]} bp → {sv_len} bp")
     print("  [gkmexplain] Computing via score_variants(method='gkmexplain')...")
 
-    return model.score_variants(
-        a1_crop,
-        a2_crop,
-        method="gkmexplain",
-        batch_size=batch_size,
-        verbose=verbose,
+    return to_cpu(
+        model.score_variants(
+            a1_crop,
+            a2_crop,
+            method="gkmexplain",
+            batch_size=batch_size,
+            verbose=verbose,
+        )
     ).flatten()
 
 

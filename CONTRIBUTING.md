@@ -9,7 +9,8 @@ cd gkmsvm-lite
 uv pip install -e "." --group dev              # CPU + test dependencies
 uv pip install -e ".[gpu]" --group dev         # + CuPy (NVIDIA GPU)
 uv pip install -e ".[mlx]" --group dev         # + MLX (Apple Silicon GPU)
-uv pip install -e ".[examples]" --group dev    # + notebook and benchmark dependencies
+uv pip install -e ".[examples]" --group dev    # + example notebook dependencies
+uv pip install -e "." --group benchmarks       # + benchmark and figure dependencies
 ```
 
 ## Run tests

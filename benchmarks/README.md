@@ -69,7 +69,7 @@ Each set reruns the whole panel, LS-GKM included, since the host's CPU changes t
 `make apple` runs gkmsvm-lite on CPU and MLX, and LS-GKM, on one Mac, into `results/apple/` (`APPLE_SET=<label>` for another machine). It covers the panels that fit a laptop (`APPLE_PANELS`: 1A's checks on MLX, 1B, 1C, S2, S3 up to N = 40k and S4; not S3B). On a 16 GB machine the precomputed and Nyström Grams stop fitting past 20k and are recorded as skipped. macOS RSS leaves out the Metal buffers MLX allocates in unified memory, so `training_memory.py` also records each run's peak physical footprint (`peak_footprint_mb`, macOS only), which S3 and S7 plot when present. Fig. S7 summarizes it; `make figures SET=apple` draws the other panels from it, not for the paper.
 
 ```bash
-uv pip install -e ".[mlx,examples]"
+uv pip install -e ".[mlx]" --group benchmarks
 make -C benchmarks apple THREADS=4 LSGKM_BIN=<kundajelab lsgkm>/bin
 ```
 

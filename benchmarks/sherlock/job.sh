@@ -50,7 +50,7 @@ if [[ $HW == setup ]]; then
     fi
     activate "$LITE_ENV"
     command -v uv >/dev/null || conda install -y -n "$LITE_ENV" -c conda-forge uv
-    uv pip install --python "$(command -v python)" -e "$BENCH_REPO[examples,gpu]" pytest
+    uv pip install --python "$(command -v python)" -e "$BENCH_REPO[gpu]" --group "$BENCH_REPO/pyproject.toml:benchmarks" pytest
     # setup.py skips the SMO C extension when it fails to compile; fail here instead
     python -c "import gkmsvm._csmo"
     python -c "import gkmsvm, os; print('gkmsvm from', os.path.dirname(gkmsvm.__file__))"

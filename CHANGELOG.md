@@ -5,6 +5,13 @@ All notable changes to gkmsvm-lite are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-12
+
+### Changed
+
+- Slimmed `[gpu]` optional dependencies from `cupy-cuda12x[ctk]>=12.0` to `cupy-cuda12x>=14.0` plus `cuda-toolkit[cudart,nvrtc]==12.*`, dropping six unused CUDA libraries (`cublas`, `cufft`, `curand`, `cusolver`, `cusparse`, `nvjitlink`) for ~1.6 GB smaller downloads and ~2.4 GB less disk usage.
+- Slimmed `[examples]` optional dependencies (`jupyterlab` instead of the `jupyter` metapackage, removing redundant transitive entries) and moved benchmark-only dependencies (`openpyxl`, `figwig`, `nbconvert`, `ipykernel`) to a `benchmarks` dependency group.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added
@@ -155,7 +162,8 @@ Removed or renamed API:
 
 First release.
 
-[Unreleased]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.0.post1...v0.2.1
