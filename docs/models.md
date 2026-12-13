@@ -63,7 +63,7 @@ DeltaSVM scoring is much faster than full SVM scoring since it uses a linear k-m
 
 ### Native format (npz)
 
-Models trained or saved with gkmsvm-lite use a NumPy `.npz` format. The unified `load_model()` function auto-detects npz vs LS-GKM text format.
+Models trained or saved with gkmsvm-lite use a NumPy `.npz` format. Support vector sequences are stored 2-bit packed (4 bases per byte, ~3.7× smaller on disk than uncompressed codes; `load_model()` / `load_npz()` transparently reads both 2-bit and older uncompressed `.npz` files). The unified `load_model()` function auto-detects npz vs LS-GKM text format.
 
 ```python
 from gkmsvm import load_model
@@ -167,7 +167,7 @@ predictions = model(x)  # [B, 1]
 Training needs kernel values between pairs of training sequences.
 
 - **Precomputed Gram + sklearn** (`solver="libsvm"`): computes the full N x N kernel matrix in host RAM (tiles on the training device) and passes it to scikit-learn's LIBSVM-backed `SVC(kernel="precomputed")`. Fast, but O(N^2) memory: ~800 MB at N=10K.
-- **Column-cached SMO** (`solver="smo"`): WSS3 working set selection with active-set shrinking (LIBSVM-style lazy gradient reconstruction) and a float32 LRU cache of kernel columns in a C extension; memory is O(cache_size x N) (4 bytes/entry). When the l-mer index applies (a small mismatch neighborhood, e.g. d <= 3 with l <= 12, any kernel type) a column is one query of an l-mer index over the training set; otherwise columns are computed in batches through the masked join. With a cache smaller than N, evicted columns are recomputed, so it is slower than libsvm when the Gram fits.
+- **Column-cached SMO** (`solver="smo"`): division-free WSS3 working set selection with sorted active-set shrinking (eager SIMD-friendly gradient updates), fused SVR gradient loops, and a float32 LRU cache of kernel columns in a C extension; memory is O(cache_size x N) (4 bytes/entry). When the l-mer index applies (a small mismatch neighborhood, e.g. d <= 3 with l <= 12, any kernel type) a column is one query of an l-mer index over the training set; otherwise columns are computed in batches through the masked join. With a cache smaller than N, evicted columns are recomputed, so it is slower than libsvm when the Gram fits.
 - **Nyström approximation** (`solver="nystrom"`): computes kernel values against `n_components` landmarks only (`K_nm`, O(N m) memory and time), solves a linear SVM/SVR directly in the m-dimensional Nyström feature space (no N x N Gram), and projects weights back onto the <= m landmark support vectors. Saves both time and memory at large N; the solution is approximate. The model's support vectors are the landmarks, so accuracy depends on m more than when an approximate Gram trained an exact-kernel model: the default, min(N, max(2000, 20√N)), matched or beat that older path's held-out AUROC on GM12878 300 bp (`-t 2`, l=10) at N = 8k-40k (N=40k: 4,000 landmarks, AUROC 0.934 vs 0.922, in half the time).
 - **Auto** (`solver="auto"`, default): libsvm when the Gram and the run's other memory fit in available RAM (1.1 × N²×8 bytes + 2 GiB in 90% of it; and the Gram is under `max_gram_gb`), else SMO with a warning.
 
