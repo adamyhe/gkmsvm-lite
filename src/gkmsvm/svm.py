@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -102,6 +103,51 @@ def _table_raw_diff_cpu(packed, wx, table):
                         acc -= table[r]
         out[b] = acc
     return out
+
+
+_TABLE_RAW_CUDA = r"""
+#define PAD_WINDOW 0xFFFFFFFFu
+
+extern "C" __global__ void table_raw_cuda(
+    const unsigned int* __restrict__ packed,
+    const unsigned char* __restrict__ w, int w_stride, int weighted,
+    const double* __restrict__ table,
+    double* __restrict__ out, int R, int W)
+{
+    int b = blockIdx.x;
+    if (b >= R) return;
+    int tid = threadIdx.x;
+    const unsigned int* row = packed + (long long)b * W;
+    const unsigned char* wb = w + (long long)b * w_stride;
+    double acc = 0.0;
+    if (weighted) {
+        for (int i = tid; i < W; i += blockDim.x) {
+            unsigned int u = row[i];
+            if (u != PAD_WINDOW) acc += table[u] * (double)wb[i];
+        }
+    } else {
+        for (int i = tid; i < W; i += blockDim.x) {
+            unsigned int u = row[i];
+            if (u != PAD_WINDOW) acc += table[u];
+        }
+    }
+    __shared__ double sdata[128];
+    sdata[tid] = acc;
+    __syncthreads();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) out[b] = sdata[0];
+}
+"""
+
+
+@cache
+def _cuda_table_raw():
+    import cupy as cp
+
+    return cp.RawKernel(_TABLE_RAW_CUDA, "table_raw_cuda")
 
 
 @njit(parallel=True, cache=True)
@@ -723,6 +769,35 @@ class GkmSVM(DeviceModel):
                 wx_arr,
                 np.ascontiguousarray(table, dtype=np.float64),
             )
+        if not is_mlx(packed):
+            import cupy as cp
+
+            R, W = packed.shape
+            if R == 0:
+                return cp.empty(0, dtype=cp.float64)
+            weighted = wx is not None
+            w_d = (
+                cp.ascontiguousarray(cp.asarray(wx, dtype=cp.uint8))
+                if weighted
+                else cp.empty(1, dtype=cp.uint8)
+            )
+            w_stride = 0 if (not weighted or w_d.shape[0] == 1) else W
+            out = cp.empty(R, dtype=cp.float64)
+            _cuda_table_raw()(
+                (R,),
+                (128,),
+                (
+                    cp.ascontiguousarray(packed, dtype=cp.uint32),
+                    w_d,
+                    np.int32(w_stride),
+                    np.int32(1 if weighted else 0),
+                    cp.ascontiguousarray(table, dtype=cp.float64),
+                    out,
+                    np.int32(R),
+                    np.int32(W),
+                ),
+            )
+            return out
         pad = packed == PAD_WINDOW if is_padded(packed) else None
         vals = table[packed] if pad is None else table[xp.where(pad, 0, packed)]
         if wx is not None:
