@@ -7,6 +7,7 @@ All notable changes to gkmsvm-lite are documented here. The format follows
 
 ### Breaking changes
 
+- Dropped Python 3.10 support (`requires-python = ">=3.11"`, matching Python 3.10's October 2026 EOL); CI and wheel builds now cover Python 3.11–3.14.
 - `extract_loci()` and `extract_variants()` now default to `one_hot=False`, returning `[N, L]` `uint8` base codes (`A=0, C=1, G=2, T=3`) instead of `[N, 4, L]` `int8` one-hot arrays (4× less memory and direct ingestion into all scoring, training, and attribution APIs). Pass `one_hot=True` for `[N, 4, L]` `int8` one-hot arrays when interoperating with external packages (e.g., `tangermeme`).
 - `save_npz()` now stores support vector sequences 2-bit packed (`support_sequences_2bit`, 4 bases per byte, `"sv_encoding": "2bit"` in metadata), shrinking 50k-SV × 300 bp `.npz` model files from 14.69 to 3.96 MiB (3.7× smaller; unpacks in ~1.0 ms). `load_npz()` remains backward-compatible with older uncompressed `.npz` files, though files saved by this version cannot be read by older releases.
 
