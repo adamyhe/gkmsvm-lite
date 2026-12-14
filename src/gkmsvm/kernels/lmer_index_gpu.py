@@ -9,17 +9,18 @@ from functools import cache
 _CUDA_SRC = r"""
 extern "C" __global__ void lmer_index_query(
     const unsigned int* __restrict__ bx, int W, long long n_items,
-    const long long* __restrict__ offsets, const int* __restrict__ ids,
+    const OFF_T* __restrict__ offsets, const ID_T* __restrict__ ids,
     const unsigned int* __restrict__ masks, const double* __restrict__ weights,
-    int n_masks, long long n_lmers, int S, double* __restrict__ out,
+    int n_masks, long long n_lmers, int n_cols, double* __restrict__ out,
     const unsigned char* __restrict__ wx, int wx_stride,
-    const unsigned char* __restrict__ vals, int weighted, long long diag_offset)
+    const unsigned char* __restrict__ vals, int weighted, long long diag_offset,
+    int col_start)
 {
     // grid.y = query row; each thread takes one (window, neighbor) item.
     // wx [rows or 1, W], vals: window weights of the queries (wx_stride 0 when
     // the rows share one) and entries (-t 4/5, weighted = 1). diag_offset >= 0:
-    // row b only gets columns >= diag_offset + b; each l-mer's entries are
-    // sorted by column, so its scan runs down from the last and stops below lo
+    // row b only gets columns >= diag_offset + b; col_start trims columns
+    // 0..col_start-1 from out [B, n_cols].
     long long it = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (it >= n_items) return;
     int b = blockIdx.y;
@@ -27,13 +28,14 @@ extern "C" __global__ void lmer_index_query(
     long long v = (long long)(bx[(long long)b * W + i] ^ masks[t]);
     if (v >= n_lmers) return;  // padding window
     double wt = weights[t];
-    double* row = out + (long long)b * S;
+    double* row = out + (long long)b * n_cols;
     int lo = diag_offset >= 0 ? (int)(diag_offset + b) : 0;
     if (weighted) wt *= wx[(long long)b * wx_stride + i];
-    for (long long e = offsets[v + 1] - 1; e >= offsets[v]; e--) {
-        int s = ids[e];
+    long long e0 = (long long)offsets[v];
+    for (long long e = (long long)offsets[v + 1] - 1; e >= e0; e--) {
+        int s = (int)ids[e];
         if (s < lo) break;
-        atomicAdd(&row[s], weighted ? wt * vals[e] : wt);
+        atomicAdd(&row[s - col_start], weighted ? wt * vals[e] : wt);
     }
 }
 """
@@ -85,69 +87,20 @@ _METAL_SRC_W = (
     }
 """
 )
-# ISM through the index on the GPU (LmerIndex.mutants): one thread block per
-# (position, sequence). Its threads scatter the hits of the windows covering
-# the position, before (slot 0) and after each substitution (slots 1-4), into
-# a [5, S] scratch slice, then reduce sum_s coef_s (f(mutant) - f(reference))
-# over the SVs, so no [mutants, S] block leaves the GPU. old [L, B, l], new
-# [4, L, B, l]; slot_wt [L, R, l] the windows' weights (weighted only).
-_MUTANTS_BODY = """
-    long long it = item0 + GROUP;  // p * B + b
-    int p = (int)(it / B), b = (int)(it % B);
-    long long LB = (long long)L * B, sbase = (long long)GROUP * 5 * S;
-    long long o = it * l;  // old[o + j]: window j before
-    REAL dx = inv_dx[b];
-    bool skip[4];  // the reference base: its windows and norm
-    for (int v = 0; v < 4; v++)
-        skip[v] = nw[(v * LB + it) * l] == old[o] && inv_dmut[v * LB + it] == dx;
-    long long sw = ((long long)p * R + min(b, R - 1)) * l;  // slot_wt[sw + j]
-    for (int slot = 0; slot < 5 * l; slot++) {
-        int tgt = slot / l, j = slot - tgt * l;
-        if (tgt > 0 && skip[tgt - 1]) continue;
-        unsigned int u = tgt == 0 ? old[o + j] : nw[((tgt - 1) * LB + it) * l + j];
-        if (u >= (unsigned int)n_lmers) continue;  // padding
-        REAL a = weighted ? slot_wt[sw + j] : (REAL)1;
-        long long dst = sbase + (long long)tgt * S;
-        for (int t = TID; t < n_masks; t += NT) {
-            unsigned int x = u ^ masks[t];
-            REAL wt = a * weights[t];
-            for (OFF e = offsets[x]; e < offsets[x + 1]; e++)
-                SCR_ADD(dst + ids[e], weighted ? wt * (REAL)vals[e] : wt);
-        }
-    }
-    BARRIER;
-    REAL acc[4] = {0, 0, 0, 0};
-    REAL sm[4];
-    for (int v = 0; v < 4; v++) sm[v] = inv_dmut[v * LB + it];
-    for (int s = TID; s < S; s += NT) {
-        REAL r = ref[(long long)b * S + s], r0 = SCR(sbase + s), ds = inv_ds[s];
-        REAL kref = r * dx * ds;
-        REAL fref = rbf ? exp(gamma * kref) : kref;
-        for (int v = 0; v < 4; v++) {
-            if (skip[v]) continue;
-            REAL k = (r + SCR(sbase + (long long)(1 + v) * S + s) - r0) * sm[v] * ds;
-            acc[v] += coef[s] * ((rbf ? exp(gamma * k) : k) - fref);
-        }
-    }
-"""
-
 # ISM through the index on CUDA: two-pass flat-grid scatter + per-item reduce,
-# matching _IMPACT_CUDA's L2-friendly layout. Consecutive blocks in
-# lmer_index_mutants_hits share the same (position, sequence) item so only a
-# few [5, S] scratch slices are hot in L2 at once (1 block per item with 128
-# threads put hundreds of slices in DRAM). lmer_index_mutants_reduce zeroes
-# the scratch in-place as it reduces, eliminating per-launch memsets.
+# matching _IMPACT_CUDA's L2-friendly layout. Only old (slot 0) and the 3
+# non-reference mutant bases (slots 1..3) are scattered into [n, 4, S] scratch
+# (20% less scratch and 20% fewer scatter/reduce loads than [n, 5, S]).
 _MUTANTS_CUDA = r"""
 extern "C" __global__ void lmer_index_mutants_hits(
     const unsigned int* __restrict__ old, const unsigned int* __restrict__ nw,
-    const long long* __restrict__ offsets, const int* __restrict__ ids,
+    const OFF_T* __restrict__ offsets, const ID_T* __restrict__ ids,
     const unsigned char* __restrict__ vals, const unsigned int* __restrict__ masks,
     const double* __restrict__ weights, const double* __restrict__ slot_wt,
-    const double* __restrict__ inv_dx, const double* __restrict__ inv_dmut,
     double* scratch, long long item0, int n_launch, int L, int B, int l, int S,
     int n_masks, long long n_lmers, int R, int weighted)
 {
-    long long n_slots = (long long)5 * l;
+    long long n_slots = (long long)4 * l;
     long long n_total = (long long)n_launch * n_slots * n_masks;
     long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= n_total) return;
@@ -159,20 +112,29 @@ extern "C" __global__ void lmer_index_mutants_hits(
     long long it = item0 + g;
     int p = (int)(it / B), b = (int)(it % B);
     long long LB = (long long)L * B;
-    if (tgt > 0) {
-        int v = tgt - 1;
-        if (nw[(v * LB + it) * l] == old[it * l] && inv_dmut[v * LB + it] == inv_dx[b])
-            return;
+    unsigned int old0 = old[it * l];
+    if (old0 >= (unsigned int)n_lmers) return;
+    unsigned int u;
+    if (tgt == 0) {
+        u = old[it * l + j];
+    } else {
+        int ref_v = 0;
+        for (int v = 0; v < 4; v++) {
+            if (nw[(v * LB + it) * l] == old0) { ref_v = v; break; }
+        }
+        int k = tgt - 1;
+        int v = k < ref_v ? k : k + 1;
+        u = nw[(v * LB + it) * l + j];
     }
-    unsigned int u = tgt == 0 ? old[it * l + j] : nw[((tgt - 1) * LB + it) * l + j];
     if (u >= (unsigned int)n_lmers) return;
     unsigned int x = u ^ masks[t];
     double wt = weights[t];
     if (weighted)
         wt *= slot_wt[((long long)p * R + (b < R ? b : R - 1)) * l + j];
-    double* dst = scratch + ((long long)g * 5 + tgt) * S;
-    for (long long e = offsets[x]; e < offsets[x + 1]; e++)
-        atomicAdd(&dst[ids[e]], weighted ? wt * (double)vals[e] : wt);
+    double* dst = scratch + ((long long)g * 4 + tgt) * S;
+    long long e1 = (long long)offsets[x + 1];
+    for (long long e = (long long)offsets[x]; e < e1; e++)
+        atomicAdd(&dst[(int)ids[e]], weighted ? wt * (double)vals[e] : wt);
 }
 
 extern "C" __global__ void lmer_index_mutants_reduce(
@@ -180,39 +142,57 @@ extern "C" __global__ void lmer_index_mutants_reduce(
     const double* __restrict__ ref, const double* __restrict__ inv_dx,
     const double* __restrict__ inv_dmut, const double* __restrict__ inv_ds,
     const double* __restrict__ coef, double* scratch, double* __restrict__ out,
-    long long item0, int L, int B, int l, int S, int rbf, double gamma, double floor_)
+    long long item0, int L, int B, int l, int S, long long n_lmers,
+    int rbf, double gamma, double floor_)
 {
     __shared__ double red[4][32];
     int g = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
     long long it = item0 + g;
     int b = (int)(it % B);
     long long LB = (long long)L * B;
-    long long sbase = (long long)g * 5 * S;
-    double dx = inv_dx[b];
-    bool skip[4];
-    double sm[4];
+    long long sbase = (long long)g * 4 * S;
+    unsigned int old0 = old[it * l];
+    if (old0 >= (unsigned int)n_lmers) {
+        if (tid < 4) out[tid * LB + it] = 0.0;
+        return;
+    }
+    int ref_v = 0;
     for (int v = 0; v < 4; v++) {
-        skip[v] = (nw[(v * LB + it) * l] == old[it * l] && inv_dmut[v * LB + it] == dx);
+        if (nw[(v * LB + it) * l] == old0) { ref_v = v; break; }
+    }
+    double dx = inv_dx[b];
+    double sm[4];
+    bool skip[4];
+    for (int v = 0; v < 4; v++) {
         sm[v] = inv_dmut[v * LB + it];
+        skip[v] = (v == ref_v && sm[v] == dx);
     }
     double acc[4] = {0.0, 0.0, 0.0, 0.0};
     for (int s = tid; s < S; s += nt) {
         double r0 = scratch[sbase + s];
         if (r0 != 0.0) scratch[sbase + s] = 0.0;
-        double nv[4];
-        for (int v = 0; v < 4; v++) {
-            double val = scratch[sbase + (long long)(1 + v) * S + s];
-            if (val != 0.0) scratch[sbase + (long long)(1 + v) * S + s] = 0.0;
-            nv[v] = val;
-        }
+        double nv0 = scratch[sbase + S + s];
+        if (nv0 != 0.0) scratch[sbase + S + s] = 0.0;
+        double nv1 = scratch[sbase + (long long)2 * S + s];
+        if (nv1 != 0.0) scratch[sbase + (long long)2 * S + s] = 0.0;
+        double nv2 = scratch[sbase + (long long)3 * S + s];
+        if (nv2 != 0.0) scratch[sbase + (long long)3 * S + s] = 0.0;
         double r = ref[(long long)b * S + s];
+        if (r == 0.0 && r0 == 0.0 && nv0 == 0.0 && nv1 == 0.0 && nv2 == 0.0)
+            continue;
         double ds = inv_ds[s];
         double kref = r * dx * ds;
         double fref = rbf ? (kref != 0.0 ? exp(gamma * kref) : 1.0) : kref;
         double cs = coef[s];
+        double dk[4];
+        int ki = 0;
+        double nvs[3] = {nv0, nv1, nv2};
+        for (int v = 0; v < 4; v++) {
+            dk[v] = (v == ref_v) ? 0.0 : (nvs[ki++] - r0);
+        }
         for (int v = 0; v < 4; v++) {
             if (skip[v]) continue;
-            double k = (r + nv[v] - r0) * sm[v] * ds;
+            double k = (r + dk[v]) * sm[v] * ds;
             double fk = rbf ? (k != 0.0 ? exp(gamma * k) : 1.0) : k;
             acc[v] += cs * (fk - fref);
         }
@@ -283,7 +263,7 @@ extern "C" __global__ void lmer_index_impact_hits(
     const unsigned int* __restrict__ bxr, const unsigned int* __restrict__ bxa,
     int W, const unsigned char* __restrict__ wxr,
     const unsigned char* __restrict__ wxa, int wx_stride,
-    const long long* __restrict__ offsets, const int* __restrict__ ids,
+    const OFF_T* __restrict__ offsets, const ID_T* __restrict__ ids,
     const unsigned char* __restrict__ vals, const unsigned int* __restrict__ masks,
     const double* __restrict__ weights, int n_masks, long long n_lmers, int S,
     int weighted, int use_bits, double* s0, double* s1, double* s2,
@@ -303,8 +283,9 @@ extern "C" __global__ void lmer_index_impact_hits(
         if (weighted) w *= al ? wxa[(long long)b * wx_stride + i]
                               : wxr[(long long)b * wx_stride + i];
         double* dst = (pass ? s0 : al ? s2 : s1) + row;
-        for (long long e = offsets[v]; e < offsets[v + 1]; e++) {
-            int s = ids[e];
+        long long e1 = (long long)offsets[v + 1];
+        for (long long e = (long long)offsets[v]; e < e1; e++) {
+            int s = (int)ids[e];
             if (pass && use_bits && !((bits[(long long)b * ((S + 31) >> 5) + (s >> 5)]
                                        >> (s & 31)) & 1u))
                 continue;
@@ -400,43 +381,120 @@ extern "C" __global__ void lmer_index_vdelta_reduce(
 }
 """
 
-_METAL_MUTANTS_HEADER = """
-#define SCR_ADD(i, x) atomic_fetch_add_explicit(&scratch[i], x, memory_order_relaxed)
-#define SCR(i) atomic_load_explicit(&scratch[i], memory_order_relaxed)
-#define BARRIER threadgroup_barrier(mem_flags::mem_device)
-"""
-
-_METAL_MUTANTS = (
-    """
-    long item0 = params[0];
-    int L = params[1], B = params[2], l = params[3], S = params[4];
-    int n_masks = params[5], n_lmers = params[6], R = params[7];
-    int weighted = params[8], rbf = params[9];
-    float gamma = fparams[0], floor_ = fparams[1];
+# Persistent-threadgroup ISM through the index in Metal: G threadgroups each
+# own a [4, S] float32 scratch slice (old + 3 non-ref mutant bases) and walk
+# items it = item0 + g, item0 + g + G, ..., zeroing scratch in-place between
+# items so the live scratch stays cache-resident.
+_METAL_MUTANTS = """
+    uint g = threadgroup_position_in_grid.x;
     uint tid = thread_position_in_threadgroup.x;
     uint nt = threads_per_threadgroup.x;
+    long item0 = (long)params[0];
+    int n_chunk = params[1], G = params[2];
+    int L = params[3], B = params[4], l = params[5], S = params[6];
+    int n_masks = params[7], n_lmers = params[8], R = params[9];
+    int weighted = params[10], rbf = params[11];
+    float gamma = fparams[0], floor_ = fparams[1];
     threadgroup float red[4][32];
-"""
-    + _MUTANTS_BODY.replace("GROUP", "threadgroup_position_in_grid.x")
-    .replace("REAL", "float")
-    .replace("OFF", "int")
-    .replace("TID", "tid")
-    .replace("NT", "nt")
-    .replace("long long", "long")
-    + """
-    for (int v = 0; v < 4; v++) {
-        float a = simd_sum(acc[v]);
-        if (thread_index_in_simdgroup == 0) red[v][simdgroup_index_in_threadgroup] = a;
+    long LB = (long)L * B;
+    long sbase = (long)g * 4 * S;
+    int n_slots = 4 * l;
+    for (int gi = (int)g; gi < n_chunk; gi += G) {
+        long it = item0 + gi;
+        int p = (int)(it / B), b = (int)(it - (long)p * B);
+        long o = it * l;
+        uint old0 = old[o];
+        if (old0 >= (uint)n_lmers) {
+            if (tid < 4u)
+                atomic_store_explicit(&out[(long)tid * n_chunk + gi], 0.0f,
+                                      memory_order_relaxed);
+            continue;
+        }
+        int ref_v = 0;
+        for (int v = 0; v < 4; v++) {
+            if (nw[(v * LB + it) * l] == old0) { ref_v = v; break; }
+        }
+        long sw = ((long)p * R + min(b, R - 1)) * l;
+        for (int slot = 0; slot < n_slots; slot++) {
+            int tgt = slot / l, j = slot - tgt * l;
+            uint u;
+            if (tgt == 0) {
+                u = old[o + j];
+            } else {
+                int k = tgt - 1;
+                int v = k < ref_v ? k : k + 1;
+                u = nw[(v * LB + it) * l + j];
+            }
+            if (u >= (uint)n_lmers) continue;
+            float a = weighted ? slot_wt[sw + j] : 1.0f;
+            long dst = sbase + (long)tgt * S;
+            for (int t = (int)tid; t < n_masks; t += (int)nt) {
+                uint x = u ^ masks[t];
+                float wt = a * weights[t];
+                for (int e = offsets[x]; e < offsets[x + 1]; e++)
+                    atomic_fetch_add_explicit(
+                        &scratch[dst + ids[e]],
+                        weighted ? wt * (float)vals[e] : wt,
+                        memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        float dx = inv_dx[b];
+        float sm[4];
+        bool skip[4];
+        for (int v = 0; v < 4; v++) {
+            sm[v] = inv_dmut[v * LB + it];
+            skip[v] = (v == ref_v && sm[v] == dx);
+        }
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int s = (int)tid; s < S; s += (int)nt) {
+            float r0 = atomic_load_explicit(&scratch[sbase + s], memory_order_relaxed);
+            if (r0 != 0.0f)
+                atomic_store_explicit(&scratch[sbase + s], 0.0f, memory_order_relaxed);
+            float nv0 = atomic_load_explicit(&scratch[sbase + S + s], memory_order_relaxed);
+            if (nv0 != 0.0f)
+                atomic_store_explicit(&scratch[sbase + S + s], 0.0f, memory_order_relaxed);
+            float nv1 = atomic_load_explicit(&scratch[sbase + (long)2 * S + s], memory_order_relaxed);
+            if (nv1 != 0.0f)
+                atomic_store_explicit(&scratch[sbase + (long)2 * S + s], 0.0f, memory_order_relaxed);
+            float nv2 = atomic_load_explicit(&scratch[sbase + (long)3 * S + s], memory_order_relaxed);
+            if (nv2 != 0.0f)
+                atomic_store_explicit(&scratch[sbase + (long)3 * S + s], 0.0f, memory_order_relaxed);
+            float r = ref[(long)b * S + s];
+            if (r == 0.0f && r0 == 0.0f && nv0 == 0.0f && nv1 == 0.0f && nv2 == 0.0f)
+                continue;
+            float ds = inv_ds[s];
+            float kref = r * dx * ds;
+            float fref = rbf ? (kref != 0.0f ? exp(gamma * kref) : 1.0f) : kref;
+            float cs = coef[s];
+            float nvs[3] = {nv0, nv1, nv2};
+            float dk[4];
+            int ki = 0;
+            for (int v = 0; v < 4; v++) {
+                dk[v] = (v == ref_v) ? 0.0f : (nvs[ki++] - r0);
+            }
+            for (int v = 0; v < 4; v++) {
+                if (skip[v]) continue;
+                float k = (r + dk[v]) * sm[v] * ds;
+                float fk = rbf ? (k != 0.0f ? exp(gamma * k) : 1.0f) : k;
+                acc[v] += cs * (fk - fref);
+            }
+        }
+        for (int v = 0; v < 4; v++) {
+            float a = simd_sum(acc[v]);
+            if (thread_index_in_simdgroup == 0) red[v][simdgroup_index_in_threadgroup] = a;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 4u) {
+            float t = 0.0f;
+            for (uint q = 0u; q < (nt + 31u) / 32u; q++) t += red[tid][q];
+            float val = skip[tid] ? 0.0f : (rbf ? floor_ : 1.0f) * t;
+            atomic_store_explicit(&out[(long)tid * n_chunk + gi], val,
+                                  memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 4) {
-        float t = 0.0f;
-        for (uint g = 0; g < (nt + 31) / 32; g++) t += red[tid][g];
-        float val = skip[tid] ? 0.0f : (rbf ? floor_ : 1.0f) * t;
-        atomic_store_explicit(&out[tid * LB + it], val, memory_order_relaxed);
-    }
 """
-)
 
 # Kernel scoring through the index in Metal (LmerIndex.reduce on MLX): the
 # fused counterpart of _query_reduce_cpu. A fixed set of threadgroups (_METAL_
@@ -475,7 +533,7 @@ _METAL_REDUCE = """
             if (k != 0.0f)
                 atomic_store_explicit(&scratch[sbase + s], 0.0f, memory_order_relaxed);
             k *= dx * inv_ds[s];
-            acc += coef[s] * (rbf ? exp(gamma * k) : k);
+            acc += coef[s] * (rbf ? (k != 0.0f ? exp(gamma * k) : 1.0f) : k);
         }
         acc = simd_sum(acc);
         if (thread_index_in_simdgroup == 0) red[simdgroup_index_in_threadgroup] = acc;
@@ -581,7 +639,9 @@ _METAL_IMPACT = """
     uint wx_stride = (uint)params[7];
     float gamma = fparams[0], floor_ = fparams[1];
     threadgroup float red[32];
-    uint sbase = g * 3 * S, n_items = W * n_masks;
+    uint n_bufs = rbf ? 3u : 2u;
+    uint off_rd = rbf ? S : 0u, off_ad = rbf ? 2u * S : S;
+    uint sbase = g * n_bufs * S, n_items = W * n_masks;
     for (uint b = g; b < B; b += G) {
         for (uint it = tid; it < n_items; it += nt) {
             uint i = it / n_masks, t = it - i * n_masks;
@@ -589,12 +649,13 @@ _METAL_IMPACT = """
             float ar = weighted ? (float)wxr[b * wx_stride + i] : 1.0f;
             float aa = weighted ? (float)wxa[b * wx_stride + i] : 1.0f;
             bool diff = r != a || ar != aa;
+            if (!diff && !rbf) continue;
             float wt = weights[t];
             for (uint pass = 0; pass < (diff ? 2u : 1u); pass++) {
                 uint v = (pass ? a : r) ^ masks[t];
                 if (v >= n_lmers) continue;  // padding window
                 float w = wt * (pass ? aa : ar);
-                uint base = sbase + (pass ? 2 * S : diff ? S : 0);
+                uint base = sbase + (pass ? off_ad : diff ? off_rd : 0u);
                 for (int e = offsets[v]; e < offsets[v + 1]; e++)
                     atomic_fetch_add_explicit(&scratch[base + ids[e]],
                         weighted ? w * (float)vals[e] : w, memory_order_relaxed);
@@ -603,18 +664,22 @@ _METAL_IMPACT = """
         threadgroup_barrier(mem_flags::mem_device);
         float dr = inv_dr[b], acc = 0.0f;
         for (uint s = tid; s < S; s += nt) {
-            float same = atomic_load_explicit(&scratch[sbase + s],
-                                              memory_order_relaxed);
-            float rd = atomic_load_explicit(&scratch[sbase + S + s],
+            float same = 0.0f;
+            if (rbf) {
+                same = atomic_load_explicit(&scratch[sbase + s],
                                             memory_order_relaxed);
-            float ad = atomic_load_explicit(&scratch[sbase + 2 * S + s],
+                if (same != 0.0f)
+                    atomic_store_explicit(&scratch[sbase + s], 0.0f,
+                                          memory_order_relaxed);
+            }
+            float rd = atomic_load_explicit(&scratch[sbase + off_rd + s],
                                             memory_order_relaxed);
-            if (same != 0.0f)
-                atomic_store_explicit(&scratch[sbase + s], 0.0f, memory_order_relaxed);
+            float ad = atomic_load_explicit(&scratch[sbase + off_ad + s],
+                                            memory_order_relaxed);
             if (rd != 0.0f || ad != 0.0f) {
-                atomic_store_explicit(&scratch[sbase + S + s], 0.0f,
+                atomic_store_explicit(&scratch[sbase + off_rd + s], 0.0f,
                                       memory_order_relaxed);
-                atomic_store_explicit(&scratch[sbase + 2 * S + s], 0.0f,
+                atomic_store_explicit(&scratch[sbase + off_ad + s], 0.0f,
                                       memory_order_relaxed);
                 float k = same + rd, dk = ad - rd, z = dr * inv_ds[s];
                 dk *= z;
@@ -639,10 +704,11 @@ _METAL_IMPACT = """
 
 
 @cache
-def _cuda_fn(source, name):
+def _cuda_fn(source, name, off_t="long long", id_t="int"):
     import cupy as cp
 
-    return cp.RawKernel(source, name)
+    code = source.replace("OFF_T", off_t).replace("ID_T", id_t)
+    return cp.RawKernel(code, name)
 
 
 @cache
@@ -724,6 +790,5 @@ def _metal_mutants():
         + ["params", "fparams"],
         output_names=["scratch", "out"],
         source=_METAL_MUTANTS,
-        header=_METAL_MUTANTS_HEADER,
         atomic_outputs=True,
     )

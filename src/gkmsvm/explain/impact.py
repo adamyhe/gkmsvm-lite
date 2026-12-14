@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import numpy as np
 from numba import njit, prange
 
-from gkmsvm.backend import get_array_module
+from gkmsvm.backend import get_array_module, is_mlx
 from gkmsvm.explain.common import _rbf_scale
 from gkmsvm.inputs import (
     _allele_arrays,
@@ -16,6 +18,62 @@ from gkmsvm.inputs import (
     _short_rows,
 )
 from gkmsvm.svm import GkmSVM
+
+
+_IMPACT_KERNEL_CUDA = r"""
+extern "C" __global__ void impact_kernel_cuda(
+    const double* __restrict__ k_both,
+    const double* __restrict__ diag_r,
+    const double* __restrict__ diag_sv,
+    int normalize,
+    const double* __restrict__ coef,
+    double gamma, int has_rbf,
+    double* __restrict__ out, int n, int S)
+{
+    __shared__ double red[8];
+    int b = blockIdx.x;
+    if (b >= n) return;
+    int tid = threadIdx.x, nt = blockDim.x;
+    const double* rrow = k_both + (long long)b * S;
+    const double* arow = k_both + (long long)(n + b) * S;
+    double dr = normalize ? diag_r[b] : 1.0;
+    double floor_val = has_rbf ? exp(-gamma) : 0.0;
+    double acc = 0.0;
+    for (int s = tid; s < S; s += nt) {
+        double kr = rrow[s];
+        double dk = arow[s] - kr;
+        if (normalize) {
+            double denom = sqrt(dr * diag_sv[s]);
+            if (denom < 1e-10) denom = 1e-10;
+            kr /= denom;
+            dk /= denom;
+        }
+        if (has_rbf) {
+            if (kr > 0.0) {
+                dk *= (exp(gamma * (kr - 1.0)) - floor_val) / kr;
+            } else {
+                dk = 0.0;
+            }
+        }
+        acc += dk * coef[s];
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int q = 0; q < (nt >> 5); q++) tot += red[q];
+        out[b] = tot;
+    }
+}
+"""
+
+
+@cache
+def _cuda_impact_kernel():
+    import cupy as cp
+
+    return cp.RawKernel(_IMPACT_KERNEL_CUDA, "impact_kernel_cuda")
 
 
 @njit(parallel=True, cache=True)
@@ -129,20 +187,31 @@ def mutation_impact(
         xp = get_array_module(r)
         n = r.shape[0]
         both = xp.concatenate([r, a])
-        # One call for both alleles (the masked join builds its SV index once)
-        bx, bx_rc = base.pack_both(
-            both,
-            _joint_lengths(
-                L, (n, _rows(ref_lengths, s, bs)), (n, _rows(alt_lengths, s, bs))
-            ),
+        # Pack both alleles together; only ref needs RC (for ref self-norm)
+        joint_lens = _joint_lengths(
+            L, (n, _rows(ref_lengths, s, bs)), (n, _rows(alt_lengths, s, bs))
         )
-        diag_r = base.raw_diag_packed(bx[:n], None if bx_rc is None else bx_rc[:n])
+        bx = base.pack(both, joint_lens)
+        if base.normalize:
+            if base.include_rc:
+                from gkmsvm.kernels.packed import _rc_windows
+
+                if device_of(bx) == "mlx":
+                    import mlx.core as mx
+
+                    bx_rc_r = mx.array(_rc_windows(np.asarray(bx[:n]), base.l))
+                else:
+                    bx_rc_r = _rc_windows(bx[:n], base.l)
+            else:
+                bx_rc_r = None
+            diag_r = base.raw_diag_packed(bx[:n], bx_rc_r)
+        else:
+            diag_r = None
         table = model._lmer_table_for(xp)
         if table is not None:
             # Non-RBF: linear in the SVs, so sum_s coef_s dK_raw / sqrt(K(sv, sv))
             # is the l-mer table's alt minus ref (the table holds the SV norms)
-            raw = model._table_raw(bx, table)
-            dk = raw[n:] - raw[:n]
+            dk = model._table_raw_diff(bx, table)
             if base.normalize:
                 dk = dk / xp.sqrt(xp.clip(diag_r.astype(dk.dtype), 1e-10, None))
             parts.append(to_cpu(dk)[:, None])
@@ -178,6 +247,35 @@ def mutation_impact(
                     float(gamma),
                 )[:, None]
             )
+            continue
+        if not is_mlx(k_both):
+            import cupy as cp
+
+            S = k_both.shape[1]
+            has_rbf = not np.isnan(gamma)
+            out = cp.empty(n, dtype=cp.float64)
+            if n > 0:
+                _cuda_impact_kernel()(
+                    (n,),
+                    (256,),
+                    (
+                        cp.ascontiguousarray(k_both, dtype=cp.float64),
+                        cp.ascontiguousarray(diag_r, dtype=cp.float64)
+                        if base.normalize
+                        else cp.ones(1, dtype=cp.float64),
+                        cp.ascontiguousarray(model._sv_diag(), dtype=cp.float64)
+                        if base.normalize
+                        else cp.ones(1, dtype=cp.float64),
+                        np.int32(1 if base.normalize else 0),
+                        cp.ascontiguousarray(coef, dtype=cp.float64),
+                        np.float64(0.0 if not has_rbf else gamma),
+                        np.int32(1 if has_rbf else 0),
+                        out,
+                        np.int32(n),
+                        np.int32(S),
+                    ),
+                )
+            parts.append(to_cpu(out)[:, None])
             continue
         k_ref = k_both[:n]
         dk = k_both[n:] - k_ref

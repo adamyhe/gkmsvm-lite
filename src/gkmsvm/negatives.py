@@ -314,7 +314,10 @@ def generate_gc_matched_negatives(
                 rem += 1
 
     rng = np.random.default_rng(seed)
-    chosen_per_chrom: dict[str, list[tuple[int, int]]] = {c: [] for c in usable_chroms}
+    # Fixed window width W => two windows overlap iff |s1 - s2| < W, so at most
+    # one accepted start occupies each bucket s // W (O(1) overlap check).
+    chosen_buckets: dict[str, dict[int, int]] = {c: {} for c in usable_chroms}
+    empty_excl = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
     neg_seqs: list[str] = []
     neg_coords: list[tuple[str, int, int, str]] = []
     remaining = int(need.sum())
@@ -332,21 +335,32 @@ def generate_gc_matched_negatives(
             chrom = usable_chroms[int(ci)]
             start = int(rng.integers(0, int(chrom_lens[int(ci)])))
             end = start + in_window
-            ex_s, ex_e = excl.get(chrom, (np.empty(0, np.int64), np.empty(0, np.int64)))
+            ex_s, ex_e = excl.get(chrom, empty_excl)
             if _overlaps(ex_s, ex_e, start, end):
                 continue
-            # Also avoid overlapping previously picked negatives
-            if any(start < pe and end > ps for ps, pe in chosen_per_chrom[chrom]):
+            # Avoid overlapping previously picked negatives in O(1)
+            buckets = chosen_buckets[chrom]
+            bk = start // in_window
+            if bk in buckets:
+                continue
+            prev_s = buckets.get(bk - 1)
+            if prev_s is not None and start - prev_s < in_window:
+                continue
+            next_s = buckets.get(bk + 1)
+            if next_s is not None and next_s - start < in_window:
                 continue
             seq = str(genome[chrom][start:end]).upper()
-            if _n_fraction(seq) > max_n_frac:
+            gc = seq.count("G") + seq.count("C")
+            acgt = gc + seq.count("A") + seq.count("T")
+            if 1.0 - acgt / len(seq) > max_n_frac:
                 continue
-            b = min(n_bins - 1, int(_gc_fraction(seq) / gc_tol))
+            gc_frac = 0.5 if acgt == 0 else gc / acgt
+            b = min(n_bins - 1, int(gc_frac / gc_tol))
             if need[b] <= 0:
                 continue
             need[b] -= 1
             remaining -= 1
-            chosen_per_chrom[chrom].append((start, end))
+            buckets[bk] = start
             neg_seqs.append(seq)
             neg_coords.append((chrom, start, end, f"{chrom}:{start}-{end}"))
 

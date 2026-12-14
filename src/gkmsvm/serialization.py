@@ -9,16 +9,19 @@ from pathlib import Path
 import numpy as np
 
 from gkmsvm.backend import to_cpu
-from gkmsvm.codec import decode_codes
+from gkmsvm.codec import decode_codes, pack_2bit, unpack_2bit
 
 
 def save_npz(model, path: str | Path) -> None:
-    """Save a GkmSVM model in native npz format."""
+    """Save a GkmSVM model in native npz format (2-bit packed support sequences)."""
+    svs = to_cpu(model.support_sequences)
     metadata = {
         "bias": float(model.bias),
         "svm_type": getattr(model, "svm_type", "c_svc"),
         "kernel_type": model.kernel_type,
         "kernel_params": model._kernel_params,
+        "sv_encoding": "2bit",
+        "sv_seq_length": int(svs.shape[1]),
     }
     if model.sv_chunk_size is not None:
         metadata["sv_chunk_size"] = model.sv_chunk_size
@@ -26,7 +29,7 @@ def save_npz(model, path: str | Path) -> None:
     extra = {} if model.sv_lengths is None else {"sv_lengths": model.sv_lengths}
     np.savez(
         path,
-        support_sequences=to_cpu(model.support_sequences),
+        support_sequences_2bit=pack_2bit(svs),
         coefficients=to_cpu(model.coefficients),
         metadata=np.void(json.dumps(metadata).encode("utf-8")),
         **extra,
@@ -72,13 +75,17 @@ def load_deltasvm_npz(path: str | Path, *, device: str = "cpu"):
 
 
 def load_npz(path: str | Path, *, device: str = "cpu"):
-    """Load a GkmSVM model from native npz format."""
+    """Load a GkmSVM model from native npz format (2-bit or legacy uint8/OHE)."""
     from gkmsvm.svm import GkmSVM
 
     data, metadata = _read_npz(path)
+    if "support_sequences_2bit" in data.files:
+        svs = unpack_2bit(data["support_sequences_2bit"], metadata["sv_seq_length"])
+    else:
+        svs = data["support_sequences"]
 
     return GkmSVM(
-        support_sequences=data["support_sequences"],
+        support_sequences=svs,
         # Files from before SVs of different lengths have none: uniform
         sv_lengths=data["sv_lengths"] if "sv_lengths" in data.files else None,
         coefficients=data["coefficients"],

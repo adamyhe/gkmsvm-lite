@@ -17,28 +17,41 @@ from gkmsvm.kernels.packed import PAD_WINDOW
 # position k (perturbation: a delta-0 pair adds to the other three bases, by
 # way of q), then writes them to part [slices, B, W, 4, 16] (_fold_windows)
 _EXPLAIN_METAL_ROUND = """        uint n = min(16u, t_end - t0);
-        for (uint j = 0; j < n; j++) {
-            uint mask = simd_shuffle(my_mask, (ushort)(src + j));
-            float av = simd_shuffle(my_a, (ushort)(src + j));
-            float bv = simd_shuffle(my_b, (ushort)(src + j));
-            if (av == 0.0f && bv == 0.0f) continue;
-            uint d = (mask >> shift) & 3u;
-            float val;
-            if (d != 0u) {
-                val = bv;
-            } else if (perturbation) {
-                q += av;
-                val = -av;
-            } else {
-                val = av;
+        if (importance) {
+            for (uint j = 0; j < n; j++) {
+                uint mask = simd_shuffle(my_mask, (ushort)(src + j));
+                float av = simd_shuffle(my_a, (ushort)(src + j));
+                if (av != 0.0f && ((mask >> shift) & 3u) == 0u) r0 += av;
             }
-            r0 += d == 0u ? val : 0.0f;
-            r1 += d == 1u ? val : 0.0f;
-            r2 += d == 2u ? val : 0.0f;
-            r3 += d == 3u ? val : 0.0f;
+        } else {
+            for (uint j = 0; j < n; j++) {
+                uint mask = simd_shuffle(my_mask, (ushort)(src + j));
+                float av = simd_shuffle(my_a, (ushort)(src + j));
+                float bv = simd_shuffle(my_b, (ushort)(src + j));
+                if (av == 0.0f && bv == 0.0f) continue;
+                uint d = (mask >> shift) & 3u;
+                float val;
+                if (d != 0u) {
+                    val = bv;
+                } else if (perturbation) {
+                    q += av;
+                    val = -av;
+                } else {
+                    val = av;
+                }
+                r0 += d == 0u ? val : 0.0f;
+                r1 += d == 1u ? val : 0.0f;
+                r2 += d == 2u ? val : 0.0f;
+                r3 += d == 3u ? val : 0.0f;
+            }
         }
     }
     if (!valid || lane >= l) return;
+    if (importance) {
+        uint o = ((slice * B + b) * W + i) * 16 + lane;
+        part[o] = r0;
+        return;
+    }
     uint o = (((slice * B + b) * W + i) * 4) * 16 + lane;
     part[o] = r0 + q;
     part[o + 16] = r1 + q;
@@ -65,6 +78,7 @@ _EXPLAIN_LMER_METAL = (
     uint perturbation = (uint)params[6], weighted = (uint)params[7];
     uint wx_stride = (uint)params[8], B = (uint)params[9], l = (uint)params[10];
     uint v_row = b * (uint)params[11];  // V's row: each row's own (_dense_V) or one
+    uint importance = (uint)params[12];
     // Groups past the last window still take part in the shuffles
     bool valid = i < W;
     uint u = valid ? bx[b * W + i] : 0u;
@@ -97,7 +111,7 @@ _EXPLAIN_LMER_METAL = (
                 }
                 if (weighted) wv *= wx[b * wx_stride + i];
                 my_a = wv * table_a[levels[t]];
-                my_b = wv * table_b[levels[t]];
+                my_b = importance ? 0.0f : wv * table_b[levels[t]];
             }
         }
 """
@@ -133,7 +147,7 @@ def _metal_explain_lmer():
     )
 
 
-def _metal_slices(n, per_slice, B, W):
+def _metal_slices(n, per_slice, B, W, channels=4):
     """_launch_slices for the Metal kernels' grid (W windows per row, a
     16-lane group each), with the window partials capped at
     _EXPLAIN_LMER_METAL_BYTES; also returns the threadgroups per row."""
@@ -143,13 +157,22 @@ def _metal_slices(n, per_slice, B, W):
         per_slice,
         groups * _EXPLAIN_LMER_METAL_THREADS,
         B,
-        max(1, _EXPLAIN_LMER_METAL_BYTES // (B * W * 4 * 16 * 4)),
+        max(1, _EXPLAIN_LMER_METAL_BYTES // (B * W * channels * 16 * 4)),
     )
     return n_slices, chunk, groups
 
 
 def _metal_fold(
-    kernel, inputs, packed_x, n_slices, groups, inv_dx, l, seqlen, defer=False
+    kernel,
+    inputs,
+    packed_x,
+    n_slices,
+    groups,
+    inv_dx,
+    l,
+    seqlen,
+    defer=False,
+    importance=False,
 ):
     """Launch a Metal explain kernel over (groups, n_slices, B) threadgroups and
     fold its window partials: [B, 4, seqlen] float64 NumPy. defer: start the
@@ -158,25 +181,48 @@ def _metal_fold(
     import mlx.core as mx
 
     B, W = packed_x.shape
+    channels = 1 if importance else 4
     part = kernel(
         inputs=inputs,
         template=[],
         grid=(groups * _EXPLAIN_LMER_METAL_THREADS, n_slices, B),
         threadgroup=(_EXPLAIN_LMER_METAL_THREADS, 1, 1),
-        output_shapes=[(n_slices * B * W * 4 * 16,)],
+        output_shapes=[(n_slices * B * W * channels * 16,)],
         output_dtypes=[mx.float32],
         init_value=0,
     )[0]
     packed_x = np.ascontiguousarray(packed_x)
 
     def finish():
-        p = np.array(part).reshape(n_slices, B, W, 4, 16)
+        mx.eval(part)
+        if importance:
+            p = np.asarray(part).reshape(n_slices, B, W, 16)
+            return _fold_windows_imp(packed_x, p, inv_dx, l, seqlen)
+        p = np.asarray(part).reshape(n_slices, B, W, 4, 16)
         return _fold_windows(packed_x, p, inv_dx, l, seqlen)
 
     if defer:
         mx.async_eval(part)
         return finish
     return finish()
+
+
+@njit(parallel=True, cache=True)
+def _fold_windows_imp(packed_x, part, inv_dx, l, seqlen):
+    """[B, 4, seqlen] float64 importance from window partials [slices, B, W, 16]."""
+    n_slices, B, W = part.shape[:3]
+    out = np.zeros((B, 4, seqlen))
+    for b in prange(B):
+        for c in range(n_slices):
+            for i in range(W):
+                u = packed_x[b, i]
+                if u == PAD_WINDOW:
+                    continue
+                for k in range(l):
+                    uk = int((u >> np.uint32(2 * k)) & np.uint32(3))
+                    out[b, uk, i + k] += part[c, b, i, k]
+        out[b] *= inv_dx[b]
+    return out
 
 
 @njit(parallel=True, cache=True)
@@ -187,17 +233,15 @@ def _fold_windows(packed_x, part, inv_dx, l, seqlen):
     n_slices, B, W = part.shape[:3]
     out = np.zeros((B, 4, seqlen))
     for b in prange(B):
-        for i in range(W):
-            u = packed_x[b, i]
-            if u == PAD_WINDOW:
-                continue
-            for k in range(l):
-                uk = (u >> np.uint32(2 * k)) & np.uint32(3)
-                for d in range(4):
-                    acc = 0.0
-                    for c in range(n_slices):
-                        acc += part[c, b, i, d, k]
-                    out[b, int(uk ^ np.uint32(d)), i + k] += acc
+        for c in range(n_slices):
+            for i in range(W):
+                u = packed_x[b, i]
+                if u == PAD_WINDOW:
+                    continue
+                for k in range(l):
+                    uk = (u >> np.uint32(2 * k)) & np.uint32(3)
+                    for d in range(4):
+                        out[b, int(uk ^ np.uint32(d)), i + k] += part[c, b, i, d, k]
         out[b] *= inv_dx[b]
     return out
 
@@ -218,6 +262,7 @@ def _explain_lmer_metal(
     wx,
     cache,
     defer=False,
+    importance=False,
 ):
     """_explain_lmer_gpu in Metal: [B, 4, seqlen] float64 NumPy. V: the SVs'
     [4^l] l-mer weights (float32 on the device, cached in `cache`) or each
@@ -258,7 +303,9 @@ def _explain_lmer_metal(
     weighted = wx.shape[1] > 0
     wx_stride = W if weighted and wx.shape[0] > 1 else 0
     wx_d = mx.array(wx.astype(np.float32)) if weighted else zero_f
-    n_slices, chunk, groups = _metal_slices(n_masks, 256, B, W)
+    n_slices, chunk, groups = _metal_slices(
+        n_masks, 256, B, W, channels=1 if importance else 4
+    )
     params = [
         W,
         n_masks,
@@ -272,6 +319,7 @@ def _explain_lmer_metal(
         B,
         l,
         v_stride,
+        int(importance),
     ]
     inputs = [
         mx.array(np.ascontiguousarray(packed_x, dtype=np.uint32)),
@@ -297,6 +345,7 @@ def _explain_lmer_metal(
         l,
         seqlen,
         defer,
+        importance=importance,
     )
 
 
@@ -316,6 +365,7 @@ _EXPLAIN_SV_METAL = """
     uint Wy = (uint)params[3], S = (uint)params[4], perturbation = (uint)params[5];
     uint weighted = (uint)params[6], wx_stride = (uint)params[7], B = (uint)params[8];
     uint l = (uint)params[9], min_matches = (uint)params[10], wy_stride = (uint)params[11];
+    uint importance = (uint)params[12];
     // Groups past the last window (or on a PAD one) still take part in the shuffles
     uint u = i < W ? bx[b * W + i] : 0xFFFFFFFFu;
     bool valid = u != 0xFFFFFFFFu;
@@ -339,7 +389,7 @@ _EXPLAIN_SV_METAL = """
                     ew *= wx[b * wx_stride + i] * wy[s * wy_stride + (t - s * Wy)];
                 my_mask = x;
                 my_a = ew * table_a[mm];
-                my_b = ew * table_b[mm];
+                my_b = importance ? 0.0f : ew * table_b[mm];
             }
         }
         // Only the lanes holding a pair go round (the same set for the 16 lanes)
@@ -347,11 +397,27 @@ _EXPLAIN_SV_METAL = """
         uint pending = (uint)(vote >> src) & 0xFFFFu;
 """ + _EXPLAIN_METAL_ROUND.replace(
     """        uint n = min(16u, t_end - t0);
-        for (uint j = 0; j < n; j++) {
+        if (importance) {
+            for (uint j = 0; j < n; j++) {
+                uint mask = simd_shuffle(my_mask, (ushort)(src + j));
+                float av = simd_shuffle(my_a, (ushort)(src + j));
+                if (av != 0.0f && ((mask >> shift) & 3u) == 0u) r0 += av;
+            }
+        } else {
+            for (uint j = 0; j < n; j++) {
 """,
-    """        while (pending != 0u) {
-            uint j = ctz(pending);
-            pending &= pending - 1u;
+    """        if (importance) {
+            while (pending != 0u) {
+                uint j = ctz(pending);
+                pending &= pending - 1u;
+                uint mask = simd_shuffle(my_mask, (ushort)(src + j));
+                float av = simd_shuffle(my_a, (ushort)(src + j));
+                if (av != 0.0f && ((mask >> shift) & 3u) == 0u) r0 += av;
+            }
+        } else {
+            while (pending != 0u) {
+                uint j = ctz(pending);
+                pending &= pending - 1u;
 """,
 )
 
@@ -380,6 +446,8 @@ def _explain_sv_metal(
     perturbation,
     wx,
     wy,
+    *,
+    importance=False,
 ):
     """_explain_cpu in Metal (arguments the same, on CPU): [B, 4, seqlen]
     float64 NumPy, folded from float32 window partials."""
@@ -390,7 +458,9 @@ def _explain_sv_metal(
     n_items = S_c * Wy
     weighted = wx.shape[1] > 0
     zero_f = mx.zeros(2, dtype=mx.float32)  # (a 1-element input would be a constant)
-    n_slices, chunk, groups = _metal_slices(n_items, 1024, B, W)
+    n_slices, chunk, groups = _metal_slices(
+        n_items, 1024, B, W, channels=1 if importance else 4
+    )
     params = [
         W,
         n_items,
@@ -404,6 +474,7 @@ def _explain_sv_metal(
         l,
         min_matches,
         Wy if weighted and wy.shape[0] > 1 else 0,
+        int(importance),
     ]
 
     def f32(a):
@@ -420,5 +491,13 @@ def _explain_sv_metal(
         mx.array(params, dtype=mx.int32),
     ]
     return _metal_fold(
-        _metal_explain_sv(), inputs, packed_x, n_slices, groups, np.ones(B), l, seqlen
+        _metal_explain_sv(),
+        inputs,
+        packed_x,
+        n_slices,
+        groups,
+        np.ones(B),
+        l,
+        seqlen,
+        importance=importance,
     )

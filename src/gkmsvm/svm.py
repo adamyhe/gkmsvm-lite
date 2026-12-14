@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -29,6 +30,7 @@ from gkmsvm.kernels.packed import (
     PackedGkmKernel,
     is_padded,
 )
+from gkmsvm.kernels.primitives import _packed_mismatches, _rc_window
 from gkmsvm.kernels.rbf import RbfGkmKernel, RbfKernel
 from gkmsvm.kernels.weighted import (
     CenterWeightedGkmKernel,
@@ -37,6 +39,277 @@ from gkmsvm.kernels.weighted import (
 
 if TYPE_CHECKING:
     from gkmsvm.deltasvm import DeltaSVM
+
+
+_PAD = PAD_WINDOW
+
+
+@njit(parallel=True, cache=True)
+def _table_raw_cpu(packed, wx, table):
+    """[B] sum of table[packed[b, i]] * wx over non-PAD windows (fused)."""
+    B, W = packed.shape
+    weighted = wx.shape[0] > 0
+    wx_multi = wx.shape[0] > 1
+    out = np.empty(B, dtype=np.float64)
+    for b in prange(B):
+        acc = 0.0
+        if weighted:
+            wrow = wx[np.int64(b) if wx_multi else np.int64(0)]
+            for i in range(W):
+                u = packed[b, i]
+                if u != _PAD:
+                    acc += table[u] * wrow[i]
+        else:
+            for i in range(W):
+                u = packed[b, i]
+                if u != _PAD:
+                    acc += table[u]
+        out[b] = acc
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _table_raw_diff_cpu(packed, wx, table):
+    """[n] alt minus ref table sum over differing (or differently weighted) windows."""
+    n = packed.shape[0] // 2
+    W = packed.shape[1]
+    weighted = wx.shape[0] > 0
+    wx_multi = wx.shape[0] > 1
+    out = np.empty(n, dtype=np.float64)
+    for b in prange(n):
+        acc = 0.0
+        if weighted:
+            bi = np.int64(b)
+            wr = wx[bi if wx_multi else np.int64(0)]
+            wa = wx[(np.int64(n) + bi) if wx_multi else np.int64(0)]
+            for i in range(W):
+                r = packed[b, i]
+                a = packed[n + b, i]
+                ar = wr[i]
+                aa = wa[i]
+                if r != a or ar != aa:
+                    if a != _PAD:
+                        acc += table[a] * aa
+                    if r != _PAD:
+                        acc -= table[r] * ar
+        else:
+            for i in range(W):
+                r = packed[b, i]
+                a = packed[n + b, i]
+                if r != a:
+                    if a != _PAD:
+                        acc += table[a]
+                    if r != _PAD:
+                        acc -= table[r]
+        out[b] = acc
+    return out
+
+
+_SVM_CUDA = r"""
+#define PAD_WINDOW 0xFFFFFFFFu
+
+extern "C" __global__ void table_raw_cuda(
+    const unsigned int* __restrict__ packed,
+    const unsigned char* __restrict__ w, int w_stride, int weighted,
+    const double* __restrict__ table,
+    double* __restrict__ out, int R, int W)
+{
+    __shared__ double red[8];
+    int b = blockIdx.x;
+    if (b >= R) return;
+    int tid = threadIdx.x, nt = blockDim.x;
+    const unsigned int* row = packed + (long long)b * W;
+    const unsigned char* wb = w + (long long)b * w_stride;
+    double acc = 0.0;
+    if (weighted) {
+        for (int i = tid; i < W; i += nt) {
+            unsigned int u = row[i];
+            if (u != PAD_WINDOW) acc += table[u] * (double)wb[i];
+        }
+    } else {
+        for (int i = tid; i < W; i += nt) {
+            unsigned int u = row[i];
+            if (u != PAD_WINDOW) acc += table[u];
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int q = 0; q < (nt >> 5); q++) tot += red[q];
+        out[b] = tot;
+    }
+}
+
+extern "C" __global__ void table_raw_diff_cuda(
+    const unsigned int* __restrict__ packed,
+    const unsigned char* __restrict__ w, int w_stride, int weighted,
+    const double* __restrict__ table,
+    double* __restrict__ out, int n, int W)
+{
+    __shared__ double red[8];
+    int b = blockIdx.x;
+    if (b >= n) return;
+    int tid = threadIdx.x, nt = blockDim.x;
+    const unsigned int* rrow = packed + (long long)b * W;
+    const unsigned int* arow = packed + (long long)(n + b) * W;
+    const unsigned char* rw = w + (long long)b * w_stride;
+    const unsigned char* aw = w + (long long)(n + b) * w_stride;
+    double acc = 0.0;
+    if (weighted) {
+        for (int i = tid; i < W; i += nt) {
+            unsigned int r = rrow[i], a = arow[i];
+            unsigned char wr = rw[i], wa = aw[i];
+            if (r != a || wr != wa) {
+                if (a != PAD_WINDOW) acc += table[a] * (double)wa;
+                if (r != PAD_WINDOW) acc -= table[r] * (double)wr;
+            }
+        }
+    } else {
+        for (int i = tid; i < W; i += nt) {
+            unsigned int r = rrow[i], a = arow[i];
+            if (r != a) {
+                if (a != PAD_WINDOW) acc += table[a];
+                if (r != PAD_WINDOW) acc -= table[r];
+            }
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int q = 0; q < (nt >> 5); q++) tot += red[q];
+        out[b] = tot;
+    }
+}
+
+extern "C" __global__ void normalized_dot_cuda(
+    const double* __restrict__ raw,
+    const double* __restrict__ diag_x,
+    const double* __restrict__ diag_sv,
+    int normalize,
+    const double* __restrict__ coef,
+    double gamma, int has_rbf,
+    double* __restrict__ out, int B, int S)
+{
+    __shared__ double red[8];
+    int b = blockIdx.x;
+    if (b >= B) return;
+    int tid = threadIdx.x, nt = blockDim.x;
+    const double* row = raw + (long long)b * S;
+    double dx = normalize ? diag_x[b] : 1.0;
+    double acc = 0.0;
+    for (int s = tid; s < S; s += nt) {
+        double v = row[s];
+        if (normalize) {
+            double denom = sqrt(dx * diag_sv[s]);
+            if (denom < 1e-10) denom = 1e-10;
+            v /= denom;
+        }
+        if (has_rbf) v = exp(gamma * (v - 1.0));
+        acc += v * coef[s];
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int q = 0; q < (nt >> 5); q++) tot += red[q];
+        out[b] = tot;
+    }
+}
+"""
+
+
+@cache
+def _cuda_svm_mod():
+    import cupy as cp
+
+    return cp.RawModule(code=_SVM_CUDA)
+
+
+@cache
+def _cuda_table_raw():
+    return _cuda_svm_mod().get_function("table_raw_cuda")
+
+
+@cache
+def _cuda_table_raw_diff():
+    return _cuda_svm_mod().get_function("table_raw_diff_cuda")
+
+
+@cache
+def _cuda_normalized_dot():
+    return _cuda_svm_mod().get_function("normalized_dot_cuda")
+
+
+@njit(parallel=True, cache=True)
+def _lmer_self_kernels_numba(l, h, include_rc, scale):
+    """K_raw(u, u) for every u in 0..4^l-1 (DeltaSVM index order), zero [4^l, l] temp."""
+    n = 1 << (2 * l)
+    out = np.empty(n, dtype=np.float64)
+    h0 = h[0]
+    for u in prange(n):
+        val = h0
+        if include_rc:
+            u32 = np.uint32(u)
+            m = _packed_mismatches(u32, _rc_window(u32, l))
+            val += h[m]
+        out[u] = val * scale
+    return out
+
+
+@njit(cache=True)
+def _canonical_lmers_numba(l):
+    """All u in 0..4^l-1 with u <= rc(u), as uint32."""
+    n = 1 << (2 * l)
+    # Palindromes exist iff l is even: 4^(l/2) of them; total canonical = (4^l + pal) / 2
+    n_pal = (1 << l) if (l % 2 == 0) else 0
+    out = np.empty((n + n_pal) // 2, dtype=np.uint32)
+    pos = 0
+    for u in range(n):
+        u32 = np.uint32(u)
+        if u32 <= _rc_window(u32, l):
+            out[pos] = u32
+            pos += 1
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _unpack_lmers_numba(indices, l):
+    """Unpack [n] MSB-first uint32 l-mer indices to [n, l] uint8 base codes."""
+    n = indices.shape[0]
+    out = np.empty((n, l), dtype=np.uint8)
+    for i in prange(n):
+        u = indices[i]
+        for p in range(l):
+            out[i, p] = np.uint8((u >> np.uint32(2 * (l - 1 - p))) & np.uint32(3))
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _fill_rc_weights_numba(weights, todo, l):
+    """Copy weights[u] -> weights[rc(u)] for canonical indices in todo."""
+    for i in prange(todo.shape[0]):
+        u = todo[i]
+        weights[_rc_window(u, l)] = weights[u]
+
+
+@njit(parallel=True, cache=True)
+def _lmer_diag_subset_numba(indices, l, h, include_rc, scale):
+    """K_raw(u, u) for a chunk of uint32 l-mer indices."""
+    n = indices.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    h0 = h[0]
+    for i in prange(n):
+        val = h0
+        if include_rc:
+            u = indices[i]
+            val += h[_packed_mismatches(u, _rc_window(u, l))]
+        out[i] = val * scale
+    return out
 
 
 @njit(parallel=True, cache=True)
@@ -410,6 +683,36 @@ class GkmSVM(DeviceModel):
                 float(gamma),
             )
             return out[:, None]
+        if not is_mlx(raw):
+            import cupy as cp
+
+            B, S = raw.shape
+            if B == 0:
+                return cp.empty((0, 1), dtype=cp.float64)
+            norm = diag_x is not None
+            has_rbf = not np.isnan(gamma)
+            out = cp.empty(B, dtype=cp.float64)
+            _cuda_normalized_dot()(
+                (B,),
+                (256,),
+                (
+                    cp.ascontiguousarray(raw, dtype=cp.float64),
+                    cp.ascontiguousarray(diag_x, dtype=cp.float64)
+                    if norm
+                    else cp.ones(1, dtype=cp.float64),
+                    cp.ascontiguousarray(self._sv_diag(), dtype=cp.float64)
+                    if norm
+                    else cp.ones(1, dtype=cp.float64),
+                    np.int32(1 if norm else 0),
+                    cp.ascontiguousarray(self.coefficients, dtype=cp.float64),
+                    np.float64(0.0 if not has_rbf else gamma),
+                    np.int32(1 if has_rbf else 0),
+                    out,
+                    np.int32(B),
+                    np.int32(S),
+                ),
+            )
+            return out[:, None]
         k = raw.astype(float_dtype(x))
         if diag_x is not None:
             k = k / xp.clip(
@@ -513,16 +816,14 @@ class GkmSVM(DeviceModel):
             ):
                 self._lmer_table = False
                 return None
-            # The cached packed SVs (the self-kernels below pack them anyway;
-            # packing again was most of the build: 215 of 292 ms at l=11)
-            fwd, rc = self._sv_packed()
+            # The cached packed SVs (only forward needed: RC is folded in V)
+            fwd, _ = self._sv_packed()
             fwd = to_cpu(fwd)
-            rc = None if rc is None else to_cpu(rc)
             coef = to_cpu(self.coefficients).astype(np.float64)
             if kernel.normalize:
                 diag = to_cpu(self._sv_diag()).astype(np.float64)
                 coef = coef / np.sqrt(np.clip(diag, 1e-10, None))
-            table = build_lmer_table(kernel, fwd, rc, coef)
+            table = build_lmer_table(kernel, fwd, None, coef, rc_from_fwd=True)
             self._lmer_table = False if table is None else table
         return None if self._lmer_table is False else self._lmer_table
 
@@ -582,6 +883,46 @@ class GkmSVM(DeviceModel):
         window weights (PAD adds 0)."""
         xp = get_array_module(packed)
         wx = self.kernel.row_weights(packed)  # 0 on PAD
+        if xp is np:
+            wx_arr = (
+                np.empty((0, 0), dtype=np.uint8)
+                if wx is None
+                else np.ascontiguousarray(wx, dtype=np.uint8)
+            )
+            return _table_raw_cpu(
+                np.ascontiguousarray(packed, dtype=np.uint32),
+                wx_arr,
+                np.ascontiguousarray(table, dtype=np.float64),
+            )
+        if not is_mlx(packed):
+            import cupy as cp
+
+            R, W = packed.shape
+            if R == 0:
+                return cp.empty(0, dtype=cp.float64)
+            weighted = wx is not None
+            w_d = (
+                cp.ascontiguousarray(cp.asarray(wx, dtype=cp.uint8))
+                if weighted
+                else cp.empty(1, dtype=cp.uint8)
+            )
+            w_stride = 0 if (not weighted or w_d.shape[0] == 1) else W
+            out = cp.empty(R, dtype=cp.float64)
+            _cuda_table_raw()(
+                (R,),
+                (128,),
+                (
+                    cp.ascontiguousarray(packed, dtype=cp.uint32),
+                    w_d,
+                    np.int32(w_stride),
+                    np.int32(1 if weighted else 0),
+                    cp.ascontiguousarray(table, dtype=cp.float64),
+                    out,
+                    np.int32(R),
+                    np.int32(W),
+                ),
+            )
+            return out
         pad = packed == PAD_WINDOW if is_padded(packed) else None
         vals = table[packed] if pad is None else table[xp.where(pad, 0, packed)]
         if wx is not None:
@@ -589,6 +930,55 @@ class GkmSVM(DeviceModel):
         if pad is not None:
             return xp.where(pad, 0.0, vals).sum(axis=1)
         return vals.sum(axis=1)
+
+    def _table_raw_diff(self, packed, table):
+        """[n] alt minus ref table sum for [2n, W] packed [ref; alt] rows."""
+        xp = get_array_module(packed)
+        if xp is np:
+            wx = self.kernel.row_weights(packed)
+            wx_arr = (
+                np.empty((0, 0), dtype=np.uint8)
+                if wx is None
+                else np.ascontiguousarray(wx, dtype=np.uint8)
+            )
+            return _table_raw_diff_cpu(
+                np.ascontiguousarray(packed, dtype=np.uint32),
+                wx_arr,
+                np.ascontiguousarray(table, dtype=np.float64),
+            )
+        n = packed.shape[0] // 2
+        if not is_mlx(packed):
+            import cupy as cp
+
+            if n == 0:
+                return cp.empty(0, dtype=cp.float64)
+            W = packed.shape[1]
+            wx = self.kernel.row_weights(packed)
+            weighted = wx is not None
+            w_d = (
+                cp.ascontiguousarray(cp.asarray(wx, dtype=cp.uint8))
+                if weighted
+                else cp.empty(1, dtype=cp.uint8)
+            )
+            w_stride = 0 if (not weighted or w_d.shape[0] == 1) else W
+            out = cp.empty(n, dtype=cp.float64)
+            _cuda_table_raw_diff()(
+                (n,),
+                (128,),
+                (
+                    cp.ascontiguousarray(packed, dtype=cp.uint32),
+                    w_d,
+                    np.int32(w_stride),
+                    np.int32(1 if weighted else 0),
+                    cp.ascontiguousarray(table, dtype=cp.float64),
+                    out,
+                    np.int32(n),
+                    np.int32(W),
+                ),
+            )
+            return out
+        raw = self._table_raw(packed, table)
+        return raw[n:] - raw[:n]
 
     def _score_lmer_table(self, x, table, lengths=None):
         """f(x) = sum of table weights over x's windows (times their window
@@ -778,7 +1168,7 @@ class GkmSVM(DeviceModel):
             w = w * float(wt[0])
         if query_norm and kernel.normalize:
             w = w / np.sqrt(np.clip(self._lmer_self_kernels(), 1e-10, None))
-        return w.astype(np.float64)
+        return np.asarray(w, dtype=np.float64)
 
     def _lmer_self_kernels(self) -> np.ndarray:
         """K_raw(u, u) for every l-mer u, in DeltaSVM index order.
@@ -789,17 +1179,10 @@ class GkmSVM(DeviceModel):
         """
         kernel = self.kernel.base
         l = kernel.l
-        idx = np.arange(4**l)
-        digits = (
-            idx[:, None] // 4 ** np.arange(l - 1, -1, -1)
-        ) % 4  # [:, p] = base at p
-        agree = digits == 3 - digits[:, ::-1]
-        h = np.asarray(kernel._mismatch_table, dtype=np.float64)
-        self_k = np.full(len(idx), h[0])
-        if kernel.include_rc:
-            self_k = self_k + h[(~agree).sum(axis=1)]
+        h = np.ascontiguousarray(kernel._mismatch_table, dtype=np.float64)
         wt = kernel.window_weights(1)
-        return self_k if wt is None else self_k * float(wt[0]) ** 2
+        scale = 1.0 if wt is None else float(wt[0]) ** 2
+        return _lmer_self_kernels_numba(l, h, bool(kernel.include_rc), scale)
 
     def to_deltasvm(
         self,
@@ -862,21 +1245,27 @@ class GkmSVM(DeviceModel):
         base = self.kernel.base
         unnorm = not query_norm and base.normalize and base is self.kernel  # not RBF
         l = self.kernel.l
-        idx_all = np.arange(4**l, dtype=np.int64)
-        powers = 4 ** np.arange(l - 1, -1, -1)  # first base most significant
-        digits = (idx_all[:, None] // powers) % 4
-        rc = ((3 - digits[:, ::-1]) * powers).sum(axis=1)
-        todo = idx_all[idx_all <= rc] if base.include_rc else idx_all
+        todo = (
+            _canonical_lmers_numba(l)
+            if base.include_rc
+            else np.arange(4**l, dtype=np.uint32)
+        )
+        if unnorm:
+            h = np.ascontiguousarray(base._mismatch_table, dtype=np.float64)
+            wt = base.window_weights(1)
+            diag_scale = 1.0 if wt is None else float(wt[0]) ** 2
         weights = np.empty(4**l, dtype=np.float64)
         starts = range(0, len(todo), self._DELTASVM_CHUNK)
         for start in _progress(starts, verbose, "to_deltasvm"):
             idx = todo[start : start + self._DELTASVM_CHUNK]
-            x = self._match_device(digits[idx].astype(np.uint8))  # [n, l] codes
+            x = self._match_device(_unpack_lmers_numba(idx, l))  # [n, l] codes
             w = to_cpu(self._score_unbatched(x)).ravel().astype(np.float64) - self.bias
             if unnorm:
-                diag = to_cpu(base._raw_diagonal(x)).astype(np.float64)
+                diag = _lmer_diag_subset_numba(
+                    idx, l, h, bool(base.include_rc), diag_scale
+                )
                 w *= np.sqrt(np.clip(diag, 1e-10, None))
             weights[idx] = w
         if base.include_rc:
-            weights[rc[todo]] = weights[todo]
+            _fill_rc_weights_numba(weights, todo, l)
         return weights

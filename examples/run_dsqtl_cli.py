@@ -201,7 +201,8 @@ def score_variants(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Score dsQTL test variants and return (deltas, labels, effects, published_deltas)."""
     import pandas as pd
-    from gkmsvm import one_hot_encode, read_fasta, load_deltasvm_model
+    from gkmsvm import read_fasta, load_deltasvm_model
+    from gkmsvm.codec import encode_codes_batch
     from gkmsvm.backend import to_cpu
 
     pos_major = read_fasta(str(SEQ_DIR / "dsqtl_test_pos.major.fa"))
@@ -217,8 +218,8 @@ def score_variants(
         f"\nScoring {len(ref_seqs)} variants ({(labels == 1).sum()} sig + {(labels == 0).sum()} ctrl)"
     )
 
-    X_ref = np.stack([one_hot_encode(s) for s in ref_seqs])
-    X_alt = np.stack([one_hot_encode(s) for s in alt_seqs])
+    X_ref, _ = encode_codes_batch(ref_seqs)
+    X_alt, _ = encode_codes_batch(alt_seqs)
 
     dsvm = load_deltasvm_model(str(avg_weights_path), KERNEL_L)
     our_deltas = to_cpu(dsvm.score_variants(X_ref, X_alt).flatten())

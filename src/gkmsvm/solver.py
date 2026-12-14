@@ -39,21 +39,18 @@ class KernelColumnCache:
             else None
         )
         self._diag = to_cpu(diag).astype(np.float64)
+        self._inv_sqrt_diag = 1.0 / np.sqrt(np.clip(self._diag, 1e-20, None))
         # The diagonal where the columns are normalized (CuPy: on the GPU)
-        self._diag_xp = (
-            self._diag if self._xp is np or self._mlx else self._xp.asarray(self._diag)
+        self._inv_sqrt_diag_xp = (
+            self._inv_sqrt_diag
+            if self._xp is np or self._mlx
+            else self._xp.asarray(self._inv_sqrt_diag)
         )
 
-    def compute_columns(self, indices) -> dict:
-        """Normalized columns {i: K(i, :)} for `indices`, in one kernel call (uncached).
-
-        Uses symmetry, K(i, :) = K(:, i): all training sequences against the
-        batch and its reverse complements, so a masked-join kernel indexes
-        only the small batch side.
-        """
-        indices = [int(i) for i in indices]
-        if not indices:
-            return {}
+    def _compute_columns_matrix(self, indices, *, host_f32: bool = False):
+        """Normalized [B, N] matrix of columns K(i, :) for `indices` (row b is
+        column indices[b]). When host_f32=True, returns a contiguous float32
+        NumPy array in a single D2H transfer (for the C SMO float32 cache)."""
         xp = self._xp
         kernel = self._kernel
         base = kernel.base
@@ -65,20 +62,56 @@ class KernelColumnCache:
         else:
             sel = xp.asarray(idx)
         if self._index is not None:
-            raw = self._index.pairwise(self._packed[sel]).T  # K symmetric
+            raw = self._index.pairwise(self._packed[sel])  # [B, N], K symmetric
+            transposed = False
         else:
             rc = None if self._packed_rc is None else self._packed_rc[sel]
             raw = base.raw_packed(self._packed, self._packed[sel], rc)  # [N, B]
+            transposed = True
         if self._mlx:
             raw = to_cpu(raw)
             xp = np
-        raw = raw.astype(np.float64)
+            sel_d = idx
+        else:
+            sel_d = sel
+        raw = raw.astype(np.float64, copy=False)
         if base.normalize:
-            d = self._diag if xp is np else self._diag_xp
-            norm = xp.sqrt(d[:, None] * d[xp.asarray(idx)][None, :])
-            raw = raw / xp.clip(norm, 1e-10, None)
-        raw = kernel.finish(raw)
-        return {i: xp.ascontiguousarray(raw[:, b]) for b, i in enumerate(indices)}
+            inv_d = self._inv_sqrt_diag if xp is np else self._inv_sqrt_diag_xp
+            if transposed:
+                raw *= inv_d[:, None]
+                raw *= inv_d[sel_d][None, :]
+            else:
+                raw *= inv_d[sel_d][:, None]
+                raw *= inv_d[None, :]
+        if kernel is not base:
+            if hasattr(kernel, "gamma") and not is_mlx(raw):
+                raw -= 1.0
+                raw *= kernel.gamma
+                xp.exp(raw, out=raw)
+            else:
+                raw = kernel.finish(raw)
+        if transposed:
+            raw = raw.T
+        if host_f32:
+            if xp is not np:
+                raw = xp.ascontiguousarray(raw, dtype=xp.float32)
+                return np.ascontiguousarray(to_cpu(raw), dtype=np.float32)
+            return np.ascontiguousarray(raw, dtype=np.float32)
+        return raw
+
+    def compute_columns(self, indices) -> dict:
+        """Normalized columns {i: K(i, :)} for `indices`, in one kernel call (uncached).
+
+        Uses symmetry, K(i, :) = K(:, i): all training sequences against the
+        batch and its reverse complements, so a masked-join kernel indexes
+        only the small batch side.
+        """
+        indices = [int(i) for i in indices]
+        if not indices:
+            return {}
+        mat = self._compute_columns_matrix(indices, host_f32=False)
+        xp = get_array_module(mat)
+        return {i: xp.ascontiguousarray(mat[b]) for b, i in enumerate(indices)}
 
 
 def smo_solve(
@@ -288,35 +321,49 @@ def _smo_csolver(kernel, X, y, p, C, tol, max_iter, cache_size, verbose, lengths
     max_batch = max(1, _SMO_PREFETCH)
     # With the l-mer index a column costs one query row, so prefetch only
     # fills empty slots: replacing unrequested prefetches would just churn
-    capacity = min(cache_size, N)
     free_only = cache._index is not None
     lib.csmo_cache_room.restype = _ct.c_int
     lib.csmo_cache_room.argtypes = [_ct.c_void_p]
+    has_free_fn = hasattr(lib, "csmo_cache_free_slots")
+    if has_free_fn:
+        lib.csmo_cache_free_slots.restype = _ct.c_int
+        lib.csmo_cache_free_slots.argtypes = [_ct.c_void_p]
+    has_f32_fn = hasattr(lib, "csmo_cache_insert_f32")
+    if has_f32_fn:
+        lib.csmo_cache_insert_f32.restype = _ct.c_int
+        lib.csmo_cache_insert_f32.argtypes = [_ct.c_void_p, _ct.c_int, _ct.c_void_p]
     lib.csmo_cache_insert.restype = _ct.c_int
     lib.csmo_cache_insert.argtypes = [_ct.c_void_p, _ct.c_int, _ct.c_void_p]
+    capacity = min(cache_size, N)
     # ctypes swallows exceptions raised in the callback and the solver would
     # carry on with an unwritten column, so record them and raise afterwards
     errors: list[BaseException] = []
     stats = {"batches": 0, "prefetched": 0}
 
-    def _host(col):
-        return np.ascontiguousarray(to_cpu(col), dtype=np.float64)
-
-    def _columns(idx, c_cache):
-        """{idx: column, plus prefetched columns that fit in the cache}."""
+    def _columns_batch(idx, c_cache):
+        """(indices, [B, N] float32 host array) for idx plus prefetched columns."""
         extra = []
         if max_batch > 1:
-            room = lib.csmo_cache_room(c_cache)  # excludes idx's slot
             if free_only:
-                room = min(room, capacity - 1 - int(in_cache.sum()))
+                room = (
+                    lib.csmo_cache_free_slots(c_cache)
+                    if has_free_fn
+                    else min(
+                        lib.csmo_cache_room(c_cache),
+                        capacity - 1 - int(in_cache.sum()),
+                    )
+                )
+            else:
+                room = lib.csmo_cache_room(c_cache)
             if room > 0:
                 fresh = in_cache == 0
                 fresh[idx] = False
                 extra = _prefetch_candidates(
                     state, y_np, C_of, min(max_batch - 1, room), fresh
                 )
+        batch_idx = [idx, *extra]
         try:
-            return cache.compute_columns([idx, *extra])
+            return batch_idx, cache._compute_columns_matrix(batch_idx, host_f32=True)
         except Exception as exc:  # noqa: BLE001 - fall back to one column
             if not extra:
                 raise
@@ -327,17 +374,25 @@ def _smo_csolver(kernel, X, y, p, C, tol, max_iter, cache_size, verbose, lengths
                 RuntimeWarning,
                 stacklevel=2,
             )
-            return cache.compute_columns([idx])
+            return [idx], cache._compute_columns_matrix([idx], host_f32=True)
 
     def _column_callback(idx, n, out_ptr, c_cache):
         try:
-            cols = _columns(idx, c_cache)
-            col = _host(cols.pop(idx))
-            if cols:
+            batch_idx, mat = _columns_batch(idx, c_cache)
+            col = np.ascontiguousarray(mat[0], dtype=np.float64)
+            if len(batch_idx) > 1:
                 stats["batches"] += 1
-            for j, cj in cols.items():
-                cj = _host(cj)
-                stats["prefetched"] += lib.csmo_cache_insert(c_cache, j, cj.ctypes.data)
+                if has_f32_fn:
+                    for b in range(1, len(batch_idx)):
+                        stats["prefetched"] += lib.csmo_cache_insert_f32(
+                            c_cache, batch_idx[b], mat[b].ctypes.data
+                        )
+                else:
+                    for b in range(1, len(batch_idx)):
+                        cj = np.ascontiguousarray(mat[b], dtype=np.float64)
+                        stats["prefetched"] += lib.csmo_cache_insert(
+                            c_cache, batch_idx[b], cj.ctypes.data
+                        )
         except BaseException as exc:  # noqa: BLE001 - re-raised after the solver returns
             errors.append(exc)
             col = np.full(n, np.nan)

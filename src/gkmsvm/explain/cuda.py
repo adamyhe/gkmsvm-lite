@@ -30,6 +30,7 @@ void fused_explain(
     double* __restrict__ result,
     const int total_pairs, const int S, const int Wx, const int Wy,
     const int l, const int min_matches, const int seqlen, const int perturbation,
+    const int importance,
     const double* __restrict__ wx, const int wx_stride, const double* __restrict__ wy,
     const int wy_rs, const int wy_cs, const int weighted
 ) {
@@ -80,6 +81,18 @@ void fused_explain(
                 ? ec * wx[(long long)b * wx_stride + i] * wy[(long long)j * wy_rs + s * wy_cs]
                 : ec;
             double av = ew * s_a[mm];
+            if (importance) {
+                if (av == 0.0) continue;
+                for (int k = 0; k < l; k++) {
+                    int bx_k = (bx_val >> (2 * k)) & 3;
+                    int by_k = (by_val >> (2 * k)) & 3;
+                    if (bx_k == by_k) {
+                        double* row = result + (long long)b * 4 * seqlen + k + i;
+                        atomicAdd(&row[(long long)bx_k * seqlen], av);
+                    }
+                }
+                continue;
+            }
             double bv = ew * s_b[mm];
             for (int k = 0; k < l; k++) {
                 int bx_k = (bx_val >> (2 * k)) & 3;
@@ -121,6 +134,8 @@ def _explain_gpu(
     perturbation,
     wx,
     wy,
+    *,
+    importance=False,
 ):
     """Launch the CUDA kernel, accumulating into ``result`` [B, 4, seqlen] from
     packed_y_t [Wy, S_c]; wx [B or 1, Wx], wy [S_c or 1, Wy]: window weights
@@ -160,6 +175,7 @@ def _explain_gpu(
             np.int32(min_matches),
             np.int32(result.shape[2]),
             np.int32(perturbation),
+            np.int32(importance),
             cp.asarray(wx, dtype=cp.float64),
             np.int32(wx_stride),
             cp.asarray(wy, dtype=cp.float64),
@@ -195,10 +211,10 @@ void explain_lmer(
     const unsigned int* __restrict__ masks, const int* __restrict__ levels,
     const int n_masks, const int mask_chunk,
     const double* __restrict__ V,
-    const long long* __restrict__ offsets, const int* __restrict__ ids,
+    const OFF_T* __restrict__ offsets, const ID_T* __restrict__ ids,
     const double* __restrict__ w, const int S, const int use_index,
     const long long n_lmers, const double* __restrict__ table_a,
-    const double* __restrict__ table_b, const int perturbation,
+    const double* __restrict__ table_b, const int perturbation, const int importance,
     double* __restrict__ out, const double* __restrict__ wx, const int wx_stride,
     const unsigned char* __restrict__ vals, const int weighted,
     const long long v_row, const long long v_col
@@ -228,45 +244,60 @@ void explain_lmer(
                 double wv;
                 if (use_index && weighted) {
                     wv = 0.0;
-                    for (long long e = offsets[v]; e < offsets[v + 1]; e++)
-                        wv += wb[ids[e]] * vals[e];
+                    long long e1 = (long long)offsets[v + 1];
+                    for (long long e = (long long)offsets[v]; e < e1; e++)
+                        wv += wb[(int)ids[e]] * vals[e];
                 } else if (use_index) {
                     wv = 0.0;
-                    for (long long e = offsets[v]; e < offsets[v + 1]; e++) wv += wb[ids[e]];
+                    long long e1 = (long long)offsets[v + 1];
+                    for (long long e = (long long)offsets[v]; e < e1; e++)
+                        wv += wb[(int)ids[e]];
                 } else {
                     wv = V[(long long)b * v_row + (long long)v * v_col];
                 }
                 if (weighted) wv *= wx[(long long)b * wx_stride + i];
                 my_a = wv * table_a[levels[t]];
-                my_b = wv * table_b[levels[t]];
+                my_b = importance ? 0.0 : wv * table_b[levels[t]];
             }
         }
         const int n = min(GROUP, t_end - t0);
-        for (int j = 0; j < n; j++) {
-            const unsigned int mask = __shfl_sync(0xffffffffu, my_mask, j, GROUP);
-            const double av = __shfl_sync(0xffffffffu, my_a, j, GROUP);
-            const double bv = __shfl_sync(0xffffffffu, my_b, j, GROUP);
-            if (av == 0.0 && bv == 0.0) continue;
-            const unsigned int d = (mask >> shift) & 3u;
-            double val;
-            if (d != 0u) {
-                val = bv;
-            } else if (perturbation) {
-                q += av;
-                val = -av;
-            } else {
-                val = av;
+        if (importance) {
+            for (int j = 0; j < n; j++) {
+                const unsigned int mask = __shfl_sync(0xffffffffu, my_mask, j, GROUP);
+                const double av = __shfl_sync(0xffffffffu, my_a, j, GROUP);
+                if (av != 0.0 && ((mask >> shift) & 3u) == 0u) r0 += av;
             }
-            double cur = d == 0u ? r0 : d == 1u ? r1 : d == 2u ? r2 : r3;
-            cur += val;
-            r0 = d == 0u ? cur : r0;
-            r1 = d == 1u ? cur : r1;
-            r2 = d == 2u ? cur : r2;
-            r3 = d == 3u ? cur : r3;
+        } else {
+            for (int j = 0; j < n; j++) {
+                const unsigned int mask = __shfl_sync(0xffffffffu, my_mask, j, GROUP);
+                const double av = __shfl_sync(0xffffffffu, my_a, j, GROUP);
+                const double bv = __shfl_sync(0xffffffffu, my_b, j, GROUP);
+                if (av == 0.0 && bv == 0.0) continue;
+                const unsigned int d = (mask >> shift) & 3u;
+                double val;
+                if (d != 0u) {
+                    val = bv;
+                } else if (perturbation) {
+                    q += av;
+                    val = -av;
+                } else {
+                    val = av;
+                }
+                double cur = d == 0u ? r0 : d == 1u ? r1 : d == 2u ? r2 : r3;
+                cur += val;
+                r0 = d == 0u ? cur : r0;
+                r1 = d == 1u ? cur : r1;
+                r2 = d == 2u ? cur : r2;
+                r3 = d == 3u ? cur : r3;
+            }
         }
     }
     if (!valid || lane >= l) return;
     double* row = out + (long long)b * 4 * seqlen + i + lane;
+    if (importance) {
+        if (r0 != 0.0) atomicAdd(&row[(long long)uk * seqlen], r0);
+        return;
+    }
     const double r[4] = {r0, r1, r2, r3};
     for (int dd = 0; dd < 4; dd++) {
         const double val = r[dd] + q;
@@ -277,10 +308,11 @@ void explain_lmer(
 
 
 @cache
-def _cupy_explain_lmer_kernel():
+def _cupy_explain_lmer_kernel(off_t="int", id_t="unsigned short"):
     import cupy as cp
 
-    return cp.RawKernel(_EXPLAIN_LMER_CUDA, "explain_lmer")
+    code = _EXPLAIN_LMER_CUDA.replace("OFF_T", off_t).replace("ID_T", id_t)
+    return cp.RawKernel(code, "explain_lmer")
 
 
 def _explain_lmer_gpu(
@@ -299,6 +331,8 @@ def _explain_lmer_gpu(
     perturbation,
     wx,
     vals,
+    *,
+    importance=False,
 ):
     """[B, 4, seqlen] on CUDA: _explain_lmer_cpu when V is given (the SVs'
     [4^l], or each row's own [4^l, B] from _dense_V_gpu), else
@@ -322,9 +356,20 @@ def _explain_lmer_gpu(
     wx = cp.asarray(wx, dtype=cp.float64) if weighted else dummy_f
     vals = vals if vals is not None else cp.zeros(1, dtype=cp.uint8)
     out = cp.zeros((B, 4, seqlen), dtype=cp.float64)
+    off_t = (
+        ("int" if offsets.dtype == np.int32 else "long long") if use_index else "int"
+    )
+    id_t = (
+        ("unsigned short" if ids.dtype == np.uint16 else "int")
+        if use_index
+        else "unsigned short"
+    )
+    kernel = _cupy_explain_lmer_kernel(off_t, id_t)
+    dummy_off = cp.zeros(1, dtype=cp.int32)
+    dummy_id = cp.zeros(1, dtype=cp.uint16)
     for b0 in range(0, B, 65535):  # grid.z limit
         nb = min(65535, B - b0)
-        _cupy_explain_lmer_kernel()(
+        kernel(
             (blocks, n_slices, nb),
             (_EXPLAIN_LMER_BLOCK,),
             (
@@ -337,8 +382,8 @@ def _explain_lmer_gpu(
                 np.int32(n_masks),
                 np.int32(chunk),
                 dummy_f if use_index else V.ravel()[b0 * v_row :],
-                offsets if use_index else cp.zeros(1, dtype=cp.int64),
-                ids if use_index else cp.zeros(1, dtype=cp.int32),
+                offsets if use_index else dummy_off,
+                ids if use_index else dummy_id,
                 cp.ascontiguousarray(w[b0 : b0 + nb]) if use_index else dummy_f,
                 np.int32(w.shape[1] if use_index else 0),
                 np.int32(use_index),
@@ -346,6 +391,7 @@ def _explain_lmer_gpu(
                 table_a,
                 table_b,
                 np.int32(perturbation),
+                np.int32(importance),
                 out[b0 : b0 + nb],
                 wx[b0:] if wx_stride else wx,
                 np.int32(wx_stride),
@@ -367,7 +413,7 @@ _DENSE_V_BLOCK = 256
 _DENSE_V_CUDA = r"""
 extern "C" __global__
 void dense_v(
-    const long long* __restrict__ offsets, const int* __restrict__ ids,
+    const OFF_T* __restrict__ offsets, const ID_T* __restrict__ ids,
     const unsigned char* __restrict__ vals, const int weighted,
     const double* __restrict__ wT, const int B, const long long n_lmers,
     double* __restrict__ VT
@@ -377,7 +423,8 @@ void dense_v(
     const long long v = g / B;
     const int b = (int)(g - v * B);
     double acc = 0.0;
-    for (long long e = offsets[v]; e < offsets[v + 1]; e++) {
+    const long long e1 = (long long)offsets[v + 1];
+    for (long long e = (long long)offsets[v]; e < e1; e++) {
         const double x = wT[(long long)ids[e] * B + b];
         acc += weighted ? x * (double)vals[e] : x;
     }
@@ -387,10 +434,11 @@ void dense_v(
 
 
 @cache
-def _cupy_dense_v_kernel():
+def _cupy_dense_v_kernel(off_t="int", id_t="unsigned short"):
     import cupy as cp
 
-    return cp.RawKernel(_DENSE_V_CUDA, "dense_v")
+    code = _DENSE_V_CUDA.replace("OFF_T", off_t).replace("ID_T", id_t)
+    return cp.RawKernel(code, "dense_v")
 
 
 def _dense_V_gpu(offsets, ids, vals, wT):
@@ -405,7 +453,9 @@ def _dense_V_gpu(offsets, ids, vals, wT):
     n_lmers = len(offsets) - 1
     VT = cp.empty((n_lmers, B), dtype=cp.float64)
     n = n_lmers * B
-    _cupy_dense_v_kernel()(
+    off_t = "int" if offsets.dtype == np.int32 else "long long"
+    id_t = "unsigned short" if ids.dtype == np.uint16 else "int"
+    _cupy_dense_v_kernel(off_t, id_t)(
         (-(-n // _DENSE_V_BLOCK),),
         (_DENSE_V_BLOCK,),
         (

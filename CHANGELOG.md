@@ -5,6 +5,48 @@ All notable changes to gkmsvm-lite are documented here. The format follows
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Dropped Python 3.10 support (`requires-python = ">=3.11"`, matching Python 3.10's October 2026 EOL); CI and wheel builds now cover Python 3.11–3.14.
+- `extract_loci()` and `extract_variants()` now default to `one_hot=False`, returning `[N, L]` `uint8` base codes (`A=0, C=1, G=2, T=3`) instead of `[N, 4, L]` `int8` one-hot arrays (4× less memory and direct ingestion into all scoring, training, and attribution APIs). Pass `one_hot=True` for `[N, 4, L]` `int8` one-hot arrays when interoperating with external packages (e.g., `tangermeme`).
+- `save_npz()` now stores support vector sequences 2-bit packed (`support_sequences_2bit`, 4 bases per byte, `"sv_encoding": "2bit"` in metadata), shrinking 50k-SV × 300 bp `.npz` model files from 14.69 to 3.96 MiB (3.7× smaller; unpacks in ~1.0 ms). `load_npz()` remains backward-compatible with older uncompressed `.npz` files, though files saved by this version cannot be read by older releases.
+
+### Changed
+
+- **Packed window encoding & self-kernels** (`kernels/packed.py`, `direct.py`, `direct_gpu.py`, `weighted.py`):
+  - Single-pass rolling shift-register window packing and RC on CPU (Numba; `pack_both` 1.25× faster on 9800X3D) and single-launch CUDA `RawModule` eliminating $O(l)$ launches and the `pad.any()` D2H sync (`pack_both` CUDA 14.9× faster, 1.04 to 0.07 ms on RTX 5080).
+  - Unified 256-thread block-per-sequence symmetric self-diagonal kernels on CUDA and Metal (`raw_diag_packed` CUDA: 40.3× faster for `-t 2`, 14.11 to 0.35 ms; 21.8× faster for `-t 4`, 13.11 to 0.60 ms) and removed `[B, 2W]` window concatenation allocations across CPU, CUDA, and Metal.
+- **l-mer weight table & `to_deltasvm`** (`lmer_table.py`, `svm.py`):
+  - Cache-blocked radix-4 WHT with commuted high-digit convolution and single-strand `rc_from_fwd=True` folding (skipping `sv_rc_packed` D→H copies): `build_lmer_table` at $l=11$ (5k SVs) 1.96× faster (32.1 to 16.4 ms on 9800X3D).
+  - Fused parallel CPU `_table_raw` (20.7× faster at 20k × 300 bp), fused CUDA `_table_raw_cuda` (1.9–4.6× faster warm, eliminating `[R, W]` intermediates and CuPy's 1.47 s `sum(axis=1)` cold-start penalty), diff-only CUDA `_table_raw_diff_cuda` (3.0× faster on 300 bp SNPs), fused CUDA `_normalized_dot_cuda` (1.8× faster on 512 × 20k RBF, zero `[B, S]` temporaries), and bitwise parallel Numba `_lmer_self_kernels` for `to_deltasvm` (85× faster and 24× less RAM at $l=11$, avoiding OOM at $l \ge 13$) with canonical `uint32` chunked RBF `to_deltasvm`.
+- **l-mer index, Gram, and mutation impact** (`kernels/lmer_index*.py`, `gram.py`, `explain/impact.py`):
+  - Direct 2-pass Numba CSR builder (1.22× faster, zero temporary key/id copies), cached `neighbor_masks`, and compact `int32` offsets (`total < 2^31`) + `uint16` SV ids (`S <= 65,535`) with typed CUDA kernels (2.0× smaller CSR footprint: 43.1 to 21.5 MiB).
+  - `LmerIndex.pairwise(..., diag_offset=r, trim=True)` allocates `[B, S - r]` directly in `compute_gram`, alongside precomputed 1D `inv_x`/`inv_y`, `copy=False`, in-place normalization/RBF finish, and `np.empty` output (self-Gram 1k × 300 bp CUDA 1.33× faster, 87.0 to 65.6 ms).
+  - `LmerIndex.impact` / `mutation_impact`: non-RBF skips shared windows on CPU and Metal (12.6× faster on 300 bp SNPs), RBF CPU uses `_add_window_both` for differing ref windows (1.25× faster on 19 bp SNPs), `impact.py` skips alt RC packing, uses diff-only CPU/CUDA table lookups and a fused CUDA `impact_kernel_cuda` fallback (1.7× faster, zero `[n, S]` temporaries), and `_query_reduce_cpu` / `_METAL_REDUCE` skip `exp(0.0)` for unhit SVs.
+- **In-silico mutagenesis** (`ism.py`, `kernels/direct.py`, `weighted.py`, `direct_gpu.py`, `lmer_index*.py`):
+  - Symmetric single-popcount 3-base-at-once `raw_diag_mutants` across CPU, CUDA, and Metal (zero `new_f`/`new_rc` host-to-device uploads, exact `N`-base handling).
+  - Fused zero-temp `_ism_table` (CPU 2.24× faster, 26.3 to 11.7 ms; CUDA 25.5× faster, 20.1 to 0.79 ms).
+  - Sliding-window `d_old` with adaptive chunking in `_query_mutants_cpu` (1.13× faster), 4-slot `[n, 4, S]` CUDA scratch in `_MUTANTS_CUDA` (4.64× faster, 21.7 to 4.68 ms), and persistent-threadgroup `_METAL_MUTANTS`.
+- **GkmExplain** (`explain/`):
+  - Native `mode="importance"` across the explain table (`[4^l, l]` — 4× smaller, fitting $l=12$ inside the 2 GiB auto limit; build + 8 seqs 9.91× faster, 674.9 to 68.1 ms; reuses a cached `"hypothetical"` table when present), CPU (1.52× faster), CUDA (6.75× faster, 10.86 to 1.61 ms), and Metal (4× smaller partial buffer).
+  - Fused `_fill_and_wht_low` + L1-blocked `_wht4_rows_hi_chunk` in `_build_explain_table` (3.56× faster at $l=11$: 673.1 to 189.0 ms).
+  - L1-resident sparse-mismatch accumulation with precomputed `(mm_pos, mm_del)` tables on CPU (5k SVs, 8 × 300 bp: hypothetical 1.20×, importance 1.52×, perturbation 1.36× faster).
+  - L1-tiled row-major flush in `_dense_V` (1.77× faster), streamed `Vb` blocks enforcing `_DENSE_V_BYTES`, skipped `count_nonzero` syncs when `lengths is None`, and cached CUDA `(masks, levels)`.
+- **DeltaSVM** (`deltasvm.py`, `importers/deltasvm.py`, `cli.py`):
+  - Cached RC-symmetrized weights (`w + w[rc]`), $O(1)$/window rolling-shift CPU kernel and zero-intermediate CUDA kernels for both $k = l$ (CUDA score 4.10× faster, 0.86 to 0.21 ms; CUDA 2k SNPs 16.9× faster, 1.52 to 0.09 ms) and gapped $k < l$ (`deltasvm_gapped_cuda`, 28.1× faster at 500 × 300 bp $l=11, k=7$, eliminating `[B, W, C(l,k), k]` temporaries), `int32` MLX indexing for $k < l$, and diff-window CPU `score_variants`.
+  - Direct array fill in `load_deltasvm_model` (eliminates the 4.2M-entry Python dict, saving ~650 MB–1.2 GB RAM at $k=11$) and half-kmer-table chunked `_save_deltasvm_weights` (4.48× faster).
+- **Training, C SMO, masked join, and negatives** (`_csmo.c`, `solver.py`, `train.py`, `kernels/masked_*.py`, `negatives.py`):
+  - C SMO: division-free WSS3 (`b*b > best_gain*a`), maintained `flags` and `neg_yG`, fused SVR $2N$ gradient loop into $N$ column loads, sorted `active_idx` during shrinking, $O(1)$ `csmo_cache_free_slots` + `csmo_cache_insert_f32` (`memcpy`), and precomputed `inv_sqrt_diag` with a single contiguous `[B, N]` `float32` D2H transfer (CUDA 1500 × 150 bp: C-SVC 2.46× faster, 106.8 to 43.5 ms; SVR 3.25× faster, 134.6 to 41.4 ms).
+  - Nyström & CV: single `K_nm` computation (extracting `K_mm` from `K_nm`), Cholesky + in-place `solve_triangular` (with row-chunked `eigh` fallback), and CV validation fold scoring on the training device.
+  - Masked join: single-buffer `[M, K+2]` in-place CSR offsets in `masked_cuda.py` (3× less offset VRAM + 256 MiB chunk cap preventing OOM at $l \ge 13$) and zero-roundtrip MLX inputs with per-level eval in `masked_metal.py`.
+  - `generate_gc_matched_negatives`: $O(1)$ spatial buckets and single-pass GC/N counting (~17× faster per draw, bit-identical).
+- **Sequence encoding & I/O** (`codec.py`, `inputs.py`, `fasta.py`, `importers/__init__.py`, `cli.py`, `train.py`):
+  - Parallel `encode_codes_batch` and `encode_one_hot_batch` across `as_batch` (8.0× faster at 20k × 300 bp), `build_model` (32.7× faster at 20k SVs), `extract_loci`, `extract_variants`, `cli._load_sequences`, and `train._to_codes`; per-chromosome bulk reads in `loci_sequences` and `variant_sequences`.
+  - Replaced `argmax().astype(uint8)` in `codec.to_codes()` with parallel Numba CPU and CUDA kernels (9.8× faster CPU OHE ingestion at 2k × 300 bp with zero `int64` temporary; `DeltaSVM` CPU on OHE drops from 11.0 to 2.0 ms).
+  - `gkmsvm predict --batch-size` now defaults to `auto` (`None`), matching `GkmSVM.__call__`.
+- **Examples** (`examples/`):
+  - Switched attribution plots in `gkmexplain_encode.ipynb` and `gkmexplain_replication.ipynb` from bar plots and heatmaps to zoomed `logomaker` sequence logos, switched all example notebooks and `run_dsqtl_cli.py` to canonical `uint8` base codes (converting to one-hot only at plotting/TF-MoDISco edges), hardened memory cleanup before TF-MoDISco, and refreshed saved timings with auto-scaled `µs`/`ms`/`s` units and cold-vs-warm comparisons.
+
 ## [0.3.1] - 2026-12-12
 
 ### Changed

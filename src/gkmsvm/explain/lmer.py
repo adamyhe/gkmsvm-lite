@@ -17,7 +17,12 @@ from gkmsvm.explain.common import (
     _rbf_weights_of,
     _sv_weights,
 )
-from gkmsvm.explain.cpu import _dense_V, _explain_index_cpu, _explain_lmer_cpu
+from gkmsvm.explain.cpu import (
+    _dense_V,
+    _explain_index_cpu,
+    _explain_lmer_cpu,
+    _precompute_mask_mismatches,
+)
 from gkmsvm.explain.cuda import _dense_V_gpu, _explain_lmer_gpu
 from gkmsvm.explain.metal import _explain_lmer_metal
 from gkmsvm.kernels.packed import PAD_WINDOW
@@ -76,6 +81,8 @@ def _explain_lmer(
     batch_size,
     verbose,
     metal=False,
+    *,
+    importance=False,
 ):
     """GkmExplain through the SVs' l-mer weights, or None when it doesn't apply.
 
@@ -125,11 +132,13 @@ def _explain_lmer(
     else:
         V = _explain_V(model)
     # Cached so the Metal path's device copies (keyed by the masks) are reused
-    key = ("explain_masks", perturbation, dmax)
+    key = ("explain_masks", perturbation, importance, dmax)
     if key not in model._sv_cache:
         nonzero = np.maximum(np.abs(table_a), np.abs(table_b))
-        model._sv_cache[key] = lmer_index.neighbor_masks(l, nonzero, dmax)
-    masks, levels = model._sv_cache[key]
+        m_arr, lv_arr = lmer_index.neighbor_masks(l, nonzero, dmax)
+        mm_pos, mm_del = _precompute_mask_mismatches(m_arr, lv_arr, l)
+        model._sv_cache[key] = (m_arr, lv_arr, mm_pos, mm_del)
+    masks, levels, mm_pos, mm_del = model._sv_cache[key]
 
     if get_array_module(x) is not np:  # (MLX reaches here as NumPy, metal=True)
         return _explain_lmer_cuda(
@@ -148,6 +157,7 @@ def _explain_lmer(
             batch_size,
             verbose,
             perturbation,
+            importance=importance,
         )
     seqlen = x.shape[-1]
     parts = []
@@ -163,29 +173,9 @@ def _explain_lmer(
         inv_dx = _inv_dx(base, packed_x, packed_x_rc)
         B_b, W = packed_x.shape
         n_split = max(1, min(W, -(-numba.get_num_threads() // B_b)))
-        jobs = []
-        if index is None:
-            jobs.append((slice(None), V, None))
-        else:
-            if split is not None:
-                w = split.weights(packed_x, inv_dx, coef, inv_ds, gamma)
-            else:
-                w = _rbf_weights(index, packed_x, inv_dx, coef, inv_ds, gamma)
-            visits = int(np.count_nonzero(packed_x != PAD_WINDOW)) * len(masks)
-            if _use_dense_V(index, visits, B_b, l, "metal" if metal else "cpu"):
-                # Rows in blocks of at most _DENSE_V_BYTES of V (float32 for
-                # Metal, built so: no conversion pass before the upload)
-                dtype = np.float32 if metal else np.float64
-                rows = max(1, _DENSE_V_BYTES // (np.dtype(dtype).itemsize * 4**l))
-                wT = np.ascontiguousarray(w.T)
-                for r0 in range(0, B_b, rows):
-                    r = slice(r0, min(B_b, r0 + rows))
-                    Vb = np.empty((r.stop - r0, 4**l), dtype=dtype)
-                    _dense_V(index.offsets, index.ids, index.vals, wT[:, r], Vb)
-                    jobs.append((r, Vb, None))
-            else:
-                jobs.append((slice(None), None, w))
-        for r, Vr, w in jobs:
+
+        def _dispatch(r, Vr, w_sub):
+            nonlocal pending
             wr = wx if wx.shape[0] == 1 else wx[r]
             if metal:
                 job = _explain_lmer_metal(
@@ -193,7 +183,7 @@ def _explain_lmer(
                     inv_dx[r],
                     Vr,
                     index,
-                    w,
+                    w_sub,
                     masks,
                     levels,
                     table_a,
@@ -204,6 +194,7 @@ def _explain_lmer(
                     wr,
                     model._sv_cache,
                     defer=True,
+                    importance=importance,
                 )
                 parts.extend(f() for f in pending)
                 pending = [job]
@@ -215,6 +206,8 @@ def _explain_lmer(
                         Vr if Vr.ndim == 2 else Vr[None],
                         masks,
                         levels,
+                        mm_pos,
+                        mm_del,
                         table_a,
                         table_b,
                         l,
@@ -222,6 +215,7 @@ def _explain_lmer(
                         perturbation,
                         n_split,
                         wr,
+                        importance,
                     )
                 )
             else:
@@ -231,9 +225,11 @@ def _explain_lmer(
                         inv_dx,
                         index.offsets,
                         index.ids,
-                        np.ascontiguousarray(w),
+                        np.ascontiguousarray(w_sub),
                         masks,
                         levels,
+                        mm_pos,
+                        mm_del,
                         table_a,
                         table_b,
                         l,
@@ -242,8 +238,37 @@ def _explain_lmer(
                         n_split,
                         wx,
                         index.vals,
+                        importance,
                     )
                 )
+
+        if index is None:
+            _dispatch(slice(None), V, None)
+        else:
+            if split is not None:
+                w = split.weights(packed_x, inv_dx, coef, inv_ds, gamma)
+            else:
+                w = _rbf_weights(index, packed_x, inv_dx, coef, inv_ds, gamma)
+            n_valid = (
+                packed_x.size
+                if lengths is None
+                else int(np.count_nonzero(packed_x != PAD_WINDOW))
+            )
+            visits = n_valid * len(masks)
+            if _use_dense_V(index, visits, B_b, l, "metal" if metal else "cpu"):
+                # Stream blocks of at most _DENSE_V_BYTES (float32 for Metal)
+                # so peak V memory stays bounded and Metal overlaps block k
+                # with block k+1's _dense_V build
+                dtype = np.float32 if metal else np.float64
+                rows = max(1, _DENSE_V_BYTES // (np.dtype(dtype).itemsize * 4**l))
+                wT = np.ascontiguousarray(w.T)
+                for r0 in range(0, B_b, rows):
+                    r = slice(r0, min(B_b, r0 + rows))
+                    Vb = np.empty((r.stop - r0, 4**l), dtype=dtype)
+                    _dense_V(index.offsets, index.ids, index.vals, wT[:, r], Vb)
+                    _dispatch(r, Vb, None)
+            else:
+                _dispatch(slice(None), None, w)
     parts.extend(f() for f in pending)
     return np.concatenate(parts)
 
@@ -264,6 +289,8 @@ def _explain_lmer_cuda(
     batch_size,
     verbose,
     perturbation,
+    *,
+    importance=False,
 ):
     """_explain_lmer's loop on CUDA (_explain_lmer_gpu); V, the masks and the
     l-mer index's arrays are uploaded once and kept in the model's caches.
@@ -283,7 +310,10 @@ def _explain_lmer_cuda(
         offsets, ids, _, _, vals = index._arrays("cuda")
         coef_d = cp.asarray(coef)
         inv_ds_d = cp.asarray(inv_ds)
-    masks, levels = cp.asarray(masks), cp.asarray(levels)
+    mask_key = ("explain_masks_cuda", l, len(masks), perturbation, importance)
+    if mask_key not in c:
+        c[mask_key] = (cp.asarray(masks), cp.asarray(levels))
+    masks, levels = c[mask_key]
     table_a = cp.asarray(table_a, dtype=cp.float64)
     table_b = cp.asarray(table_b, dtype=cp.float64)
 
@@ -297,7 +327,12 @@ def _explain_lmer_cuda(
         if index is not None:
             w = _rbf_weights(index, packed_x, inv_dx, coef_d, inv_ds_d, gamma)
             B_b = len(packed_x)
-            visits = int(cp.count_nonzero(packed_x != PAD_WINDOW)) * len(masks)
+            n_valid = (
+                packed_x.size
+                if lengths is None
+                else int(cp.count_nonzero(packed_x != PAD_WINDOW))
+            )
+            visits = n_valid * len(masks)
             if _use_dense_V(index, visits, B_b, l, "cuda"):
                 rows = max(1, _DENSE_V_BYTES // (8 * 4**l))
                 wT = cp.ascontiguousarray(w.T)
@@ -319,6 +354,7 @@ def _explain_lmer_cuda(
                         perturbation,
                         wx if wx.shape[0] == 1 else wx[r],
                         vals,
+                        importance=importance,
                     )
                 continue
         out[b0 : b0 + batch_size] = _explain_lmer_gpu(
@@ -337,6 +373,7 @@ def _explain_lmer_cuda(
             perturbation,
             wx,
             vals,
+            importance=importance,
         )
     return out
 

@@ -34,7 +34,7 @@ x, mask = encode_batch(sequences, allow_n=True)  # [N, 4, max_len], [N, max_len]
 scores = model(x, lengths=mask.sum(axis=1))  # [N, 1]
 ```
 
-Without `lengths`, a padded tail is scored as sequence (an all-zero column reads as A). Sequences shorter than `l` score NaN, with a warning, as LS-GKM gives. Windows of a fixed length avoid padding altogether: `x, kept = extract_loci(peaks, genome, in_window=300, return_mask=True)` gives summit-centered `[N, 4, 300]` int8 windows (loci running off a chromosome end are dropped; `kept` marks the loci kept), and `codec.center_crop(seqs, 300)` crops longer sequences.
+Without `lengths`, a padded tail is scored as sequence (an all-zero column reads as A). Sequences shorter than `l` score NaN, with a warning, as LS-GKM gives. Windows of a fixed length avoid padding altogether: `x, kept = extract_loci(peaks, genome, in_window=300, return_mask=True)` gives summit-centered `[N, 300]` uint8 base-code windows by default (pass `one_hot=True` for `[N, 4, 300]` int8 one-hot arrays; loci running off a chromosome end are dropped and `kept` marks the loci kept), and `codec.center_crop(seqs, 300)` crops longer sequences.
 
 ### Scoring from FASTA files
 
@@ -76,7 +76,7 @@ impact = model.score_variants(ref_seqs, alt_seqs, method="gkmexplain")
 
 Both methods score ref and alt in the same calls. Ref and alt may differ in length (indels): pass lists, or padded arrays with `ref_lengths=` / `alt_lengths=`.
 
-To extract centered REF/ALT windows directly from a VCF (`.vcf`/`.vcf.gz`) or TSV (`chrom pos ref alt [name]`) and a reference genome FASTA:
+To extract centered REF/ALT windows directly from a VCF (`.vcf`/`.vcf.gz`) or TSV (`chrom pos ref alt [name]`) and a reference genome FASTA (returning `[N, 300]` uint8 base codes by default, or `[N, 4, 300]` int8 one-hot with `one_hot=True`):
 
 ```python
 from gkmsvm import extract_variants
@@ -125,9 +125,9 @@ model.cpu()  # back to CPU
 
 Peak memory is bounded internally: kernel scoring computes [rows, S] kernel values in blocks of at most 512 MB, whatever `batch_size` says, and `batch_size` bounds how many inputs move to the device at once. When scoring goes through the masked join (no l-mer table or index applies), small `batch_size` values are raised so each call fills about 256 MB of [batch, S] values, since every call indexes all SV windows. `model.sv_chunk_size` (default 2,000) only chunks SVs inside GkmExplain. See [performance](performance.md#memory).
 
-## One-hot encoding
+## Sequence encoding and one-hot interoperability
 
-DNA sequences are represented as `[4, length]` one-hot arrays with channel order A=0, C=1, G=2, T=3. Internally, and in `model.support_sequences`, they are `[length]` uint8 base codes with the same numbering: inputs are converted on entry (N, an all-zero column, reads as A, as in LS-GKM; on the reverse strand it is then T). `one_hot_encode` rejects N unless `allow_n=True`, and other non-ACGT letters unless `allow_other=True` (read as N); DNA strings passed to the model accept N.
+Internally, in `model.support_sequences`, and by default from `extract_loci()` and `extract_variants()`, DNA sequences are represented as `[N, length]` uint8 base codes with A=0, C=1, G=2, T=3 (4× smaller than one-hot). `[B, 4, length]` one-hot arrays (any dtype, same channel order) remain accepted everywhere via a parallel Numba/CUDA conversion shim (`codec.to_codes`) for interoperability with packages such as `tangermeme` (N, an all-zero column, reads as A, as in LS-GKM; on the reverse strand it is then T). `one_hot_encode` rejects N unless `allow_n=True`, and other non-ACGT letters unless `allow_other=True` (read as N); DNA strings passed to the model accept N.
 
 ```python
 from gkmsvm import one_hot_encode, one_hot_decode, reverse_complement

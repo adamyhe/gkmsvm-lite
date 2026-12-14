@@ -201,7 +201,7 @@ def _metal_index(by_mx, seq_of_row_mx, chunk, j, Wy):
         output_dtypes=[mx.int32, mx.int32],
         init_value=0,
     )
-    return offsets, colseq, runs_np
+    return offsets, colseq, runs_np, pos
 
 
 # Columns per launch: the threadgroup counter row (32 KB limit) is TILE int32
@@ -244,17 +244,32 @@ def masked_pairwise_mlx(
     """
     import mlx.core as mx
 
+    from gkmsvm.backend import is_mlx
+
     weighted = wx is not None
     join = _metal_join(weighted)
     tile = _METAL_COL_TILE_W if weighted else _METAL_COL_TILE
-    bx = np.ascontiguousarray(np.asarray(bx_packed), dtype=np.uint32)
-    by_all = np.asarray(by_packed, dtype=np.uint32)
-    by_rc_all = (
-        None if by_rc_packed is None else np.asarray(by_rc_packed, dtype=np.uint32)
+    B, Wx = bx_packed.shape
+    S_total, Wy = by_packed.shape
+    if is_mlx(bx_packed):
+        bx_mx = bx_packed.reshape(-1).astype(mx.uint32)
+    else:
+        bx_mx = mx.array(np.ascontiguousarray(bx_packed, dtype=np.uint32).ravel())
+    by_is_mlx = is_mlx(by_packed)
+    by_all = (
+        by_packed.astype(mx.uint32)
+        if by_is_mlx
+        else np.asarray(by_packed, dtype=np.uint32)
     )
-    B, Wx = bx.shape
-    S_total, Wy = by_all.shape
-    bx_mx = mx.array(bx.ravel())
+    by_rc_all = (
+        None
+        if by_rc_packed is None
+        else (
+            by_rc_packed.astype(mx.uint32)
+            if is_mlx(by_rc_packed)
+            else np.asarray(by_rc_packed, dtype=np.uint32)
+        )
+    )
     result = np.zeros((B, S_total), dtype=np.float64)
     if weighted:
         wx_np = np.ascontiguousarray(wx, dtype=np.uint32)
@@ -265,60 +280,103 @@ def masked_pairwise_mlx(
     for c0 in range(0, S_total, tile):
         c1 = min(c0 + tile, S_total)
         S = c1 - c0
-        rows = [by_all[c0:c1]] + ([by_rc_all[c0:c1]] if by_rc_all is not None else [])
-        by = np.ascontiguousarray(np.concatenate(rows))
-        seq_of_row = np.tile(np.arange(S, dtype=np.int32), len(rows))
-        n_win = by.shape[0] * Wy
+        n_blocks = 2 if by_rc_all is not None else 1
+        if by_is_mlx and (by_rc_all is None or is_mlx(by_rc_all)):
+            rows_mx = [by_all[c0:c1]] + (
+                [by_rc_all[c0:c1]] if by_rc_all is not None else []
+            )
+            by_mx = (
+                rows_mx[0].reshape(-1)
+                if n_blocks == 1
+                else mx.concatenate(rows_mx, axis=0).reshape(-1)
+            )
+            n_win = n_blocks * S * Wy
+        else:
+            rows = [np.asarray(by_all[c0:c1], dtype=np.uint32)] + (
+                [np.asarray(by_rc_all[c0:c1], dtype=np.uint32)]
+                if by_rc_all is not None
+                else []
+            )
+            by = np.ascontiguousarray(np.concatenate(rows))
+            by_mx = mx.array(by.ravel())
+            n_win = by.shape[0] * Wy
+        seq_of_row = np.tile(np.arange(S, dtype=np.int32), n_blocks)
         if weighted:  # one entry per window: sequence id | weight << 16
             tile_w = [w if w.shape[0] == 1 else w[c0:c1] for w in blocks_w]
             wby = _column_weights(tile_w, S, interleave=False).astype(np.int32)
             seq_of_row = (np.repeat(seq_of_row, Wy) | (wby.ravel() << 16)).astype(
                 np.int32
             )
-        by_mx, seq_mx = mx.array(by.ravel()), mx.array(seq_of_row)
+        seq_mx = mx.array(seq_of_row)
         for j, coef, positions in plan:
-            K1 = (1 << (2 * j)) + 1
+            K = 1 << (2 * j)
+            K1 = K + 1
+            chunk_m = min(
+                _MASK_CHUNK,
+                len(positions),
+                max(1, (128 * 2**20) // max(1, 4 * (K1 + K) + 4 * n_win)),
+            )
             level = None
-            for m0 in range(0, len(positions), _MASK_CHUNK):
-                chunk = positions[m0 : m0 + _MASK_CHUNK]
-                offsets, colseq, runs_np = _metal_index(by_mx, seq_mx, chunk, j, Wy)
-                params = mx.array(
-                    [
-                        Wx,
-                        runs_np.shape[0],
-                        runs_np.shape[1],
-                        S,
-                        _METAL_LANES,
-                        K1,
-                        n_win,
-                    ],
-                    dtype=mx.int32,
+            w_chunks = []
+            for m0 in range(0, len(positions), chunk_m):
+                chunk = positions[m0 : m0 + chunk_m]
+                offsets, colseq, runs_np, runs_mx = _metal_index(
+                    by_mx, seq_mx, chunk, j, Wy
                 )
-                runs_mx = mx.array(runs_np.ravel())
+                params_list = [
+                    Wx,
+                    runs_np.shape[0],
+                    runs_np.shape[1],
+                    S,
+                    _METAL_LANES,
+                    K1,
+                    n_win,
+                ]
                 if weighted:
-                    params = mx.concatenate(
-                        [params, mx.array([wx_stride], dtype=mx.int32)]
-                    )
+                    params_list.append(wx_stride)
                     lo, hi = join(
-                        inputs=[bx_mx, wx_mx, runs_mx, offsets, colseq, params],
+                        inputs=[
+                            bx_mx,
+                            wx_mx,
+                            runs_mx,
+                            offsets,
+                            colseq,
+                            mx.array(params_list, dtype=mx.int32),
+                        ],
                         template=[("TILE", tile)],
                         grid=(B * _METAL_THREADS, 1, 1),
                         threadgroup=(_METAL_THREADS, 1, 1),
                         output_shapes=[(B * S,), (B * S,)],
                         output_dtypes=[mx.uint32, mx.uint32],
                     )
-                    counts = (
-                        np.array(hi).astype(np.uint64) << np.uint64(32)
-                    ) | np.array(lo).astype(np.uint64)
+                    w_chunks.append((lo, hi))
                 else:
                     counts = join(
-                        inputs=[bx_mx, runs_mx, offsets, colseq, params],
+                        inputs=[
+                            bx_mx,
+                            runs_mx,
+                            offsets,
+                            colseq,
+                            mx.array(params_list, dtype=mx.int32),
+                        ],
                         template=[("TILE", tile)],
                         grid=(B * _METAL_THREADS, 1, 1),
                         threadgroup=(_METAL_THREADS, 1, 1),
                         output_shapes=[(B * S,)],
                         output_dtypes=[mx.int32],
                     )[0]
-                level = counts if level is None else level + counts
-            result[:, c0:c1] += coef * np.array(level, dtype=np.float64).reshape(B, S)
+                    level = counts if level is None else level + counts
+            if weighted:
+                # Single Metal evaluation per level instead of syncing on every chunk
+                mx.eval([x for pair in w_chunks for x in pair])
+                acc_u64 = np.zeros(B * S, dtype=np.uint64)
+                for lo, hi in w_chunks:
+                    acc_u64 += (
+                        np.asarray(hi, dtype=np.uint64) << np.uint64(32)
+                    ) | np.asarray(lo, dtype=np.uint64)
+                result[:, c0:c1] += coef * acc_u64.astype(np.float64).reshape(B, S)
+            else:
+                result[:, c0:c1] += coef * np.array(level, dtype=np.float64).reshape(
+                    B, S
+                )
     return result

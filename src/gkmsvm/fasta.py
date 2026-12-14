@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from gkmsvm.codec import one_hot_decode, one_hot_encode
+from gkmsvm.codec import encode_codes_batch, encode_one_hot_batch, one_hot_decode
 
 
 def _open_text_read(path: Path):
@@ -139,9 +139,10 @@ def extract_loci(
     chroms: list[str] | None = None,
     return_mask: bool = False,
     summit: bool = True,
+    one_hot: bool = False,
     **kwargs,
 ) -> tuple:
-    """Extract one-hot encoded sequences from genomic coordinates.
+    """Extract encoded sequences from genomic coordinates.
 
     Requires pyfaidx. Accepts BED/narrowPeak file paths, read_loci's columns
     or a DataFrame for loci, and FASTA path for sequences.
@@ -150,8 +151,7 @@ def extract_loci(
     where center is the narrowPeak summit (``read_loci``; a DataFrame's
     ``summit`` column) when ``summit`` and one is given, else the midpoint.
     Loci on chromosomes outside ``chroms`` or missing from ``sequences``, and
-    loci whose window runs off a chromosome end, are dropped. Bases other
-    than ACGT (N, IUPAC codes) encode as all-zero, scored as A.
+    loci whose window runs off a chromosome end, are dropped.
 
     Args:
         loci: BED/narrowPeak file path, or columns chrom, start, end and
@@ -164,23 +164,30 @@ def extract_loci(
             for each locus kept. ``loci[mask]`` lines up with the returned
             sequences.
         summit: Center windows on the summit when the loci give one.
+        one_hot: If False (default), return compact ``[N, in_window]`` uint8
+            base codes (A=0, C=1, G=2, T=3; N/other as A=0). If True, return
+            ``[N, 4, in_window]`` int8 one-hot arrays (N/other as all-zero)
+            for interop with external packages.
 
     Returns:
         ``(sequences_array,)``, or ``(sequences_array, mask)`` when
-        ``return_mask`` is True; sequences_array is [N, 4, in_window] int8.
+        ``return_mask`` is True.
     """
     seqs, mask = loci_sequences(
         loci, sequences, in_window=in_window, chroms=chroms, summit=summit
     )
-    # Letters other than ACGT encode as all-zero (N)
-    results = [
-        one_hot_encode(seq, dtype=np.int8, allow_n=True, allow_other=True)
-        for seq in seqs
-    ]
-    if results:
-        X = np.ascontiguousarray(np.stack(results))
+    if one_hot:
+        if seqs:
+            X = encode_one_hot_batch(
+                seqs, dtype=np.int8, allow_n=True, allow_other=True
+            )[0]
+        else:
+            X = np.zeros((0, 4, in_window), dtype=np.int8)
     else:
-        X = np.zeros((0, 4, in_window), dtype=np.int8)
+        if seqs:
+            X = encode_codes_batch(seqs, allow_other=True)[0]
+        else:
+            X = np.zeros((0, in_window), dtype=np.uint8)
 
     return (X, mask) if return_mask else (X,)
 
@@ -205,21 +212,43 @@ def loci_sequences(loci, sequences, *, in_window, chroms=None, summit=True):
         else (np.asarray(loci["start"]) + np.asarray(loci["end"])) // 2
     )
 
-    mask = np.zeros(len(loci["chrom"]), dtype=bool)
-    seqs = []
+    n_loci = len(loci["chrom"])
+    mask = np.zeros(n_loci, dtype=bool)
+    chrom_set = set(chroms) if chroms is not None else None
+    chrom_lens: dict[str, int] = {}
+    by_chrom: dict[str, list[tuple[int, int, int]]] = {}
+    half = in_window // 2
     for i, (chrom, mid) in enumerate(zip(loci["chrom"], centers)):
-        if chroms is not None and chrom not in chroms:
+        chrom_s = str(chrom)
+        if chrom_set is not None and chrom_s not in chrom_set:
             continue
-        if chrom not in sequences:
-            continue
-
-        start = int(mid) - in_window // 2
+        clen = chrom_lens.get(chrom_s)
+        if clen is None:
+            if chrom_s not in sequences:
+                continue
+            clen = len(sequences[chrom_s])
+            chrom_lens[chrom_s] = clen
+        start = int(mid) - half
         end = start + in_window
-        if start < 0 or end > len(sequences[chrom]):
+        if start < 0 or end > clen:
             continue
-
-        seqs.append(str(sequences[chrom][start:end]))
         mask[i] = True
+        by_chrom.setdefault(chrom_s, []).append((i, start, end))
+
+    ordered: list[str | None] = [None] * n_loci
+    for chrom_s, items in by_chrom.items():
+        min_s = min(s for _, s, _ in items)
+        max_e = max(e for _, _, e in items)
+        if len(items) >= 128 or (max_e - min_s) <= len(items) * 4096:
+            # Single contiguous disk read per chromosome for large/clustered batches
+            chunk = str(sequences[chrom_s][min_s:max_e])
+            for i, s, e in items:
+                ordered[i] = chunk[s - min_s : e - min_s]
+        else:
+            chrom_rec = sequences[chrom_s]
+            for i, s, e in items:
+                ordered[i] = str(chrom_rec[s:e])
+    seqs = [s for s in ordered if s is not None]
     return seqs, mask
 
 
@@ -348,37 +377,62 @@ def variant_sequences(
         ]
     )
     mask = np.zeros(n, dtype=bool)
-    ref_seqs: list[str] = []
-    alt_seqs: list[str] = []
-    names: list[str] = []
-    mismatches = 0
-
+    chrom_set = set(chroms) if chroms is not None else None
+    chrom_lens: dict[str, int] = {}
+    by_chrom: dict[str, list[tuple[int, int, int, int, int, str, str]]] = {}
+    half = in_window // 2
     for i in range(n):
         chrom = str(variants["chrom"][i])
-        if chroms is not None and chrom not in chroms:
+        if chrom_set is not None and chrom not in chrom_set:
             continue
-        if chrom not in genome:
-            continue
+        clen = chrom_lens.get(chrom)
+        if clen is None:
+            if chrom not in genome:
+                continue
+            clen = len(genome[chrom])
+            chrom_lens[chrom] = clen
         pos = int(variants["pos"][i])
         ref_a = str(variants["ref"][i]).upper()
         alt_a = str(variants["alt"][i]).upper()
         v_start = pos - 1
         v_end = v_start + len(ref_a)
         center = (v_start + v_end) // 2
-        w_start = center - in_window // 2
+        w_start = center - half
         w_end = w_start + in_window
-        if w_start < 0 or w_end > len(genome[chrom]) or v_start < w_start or v_end > w_end:
+        if w_start < 0 or w_end > clen or v_start < w_start or v_end > w_end:
             continue
-        seq = str(genome[chrom][w_start:w_end]).upper()
-        rel_s = v_start - w_start
-        rel_e = v_end - w_start
-        if check_ref and seq[rel_s:rel_e] != ref_a:
-            mismatches += 1
-        alt_seq = seq[:rel_s] + alt_a + seq[rel_e:]
-        ref_seqs.append(seq)
-        alt_seqs.append(alt_seq)
-        names.append(str(names_in[i]))
         mask[i] = True
+        by_chrom.setdefault(chrom, []).append(
+            (i, w_start, w_end, v_start - w_start, v_end - w_start, ref_a, alt_a)
+        )
+
+    ordered_ref: list[str | None] = [None] * n
+    ordered_alt: list[str | None] = [None] * n
+    mismatches = 0
+    for chrom, items in by_chrom.items():
+        min_s = min(it[1] for it in items)
+        max_e = max(it[2] for it in items)
+        if len(items) >= 128 or (max_e - min_s) <= len(items) * 4096:
+            chunk = str(genome[chrom][min_s:max_e]).upper()
+            for i, w_start, w_end, rel_s, rel_e, ref_a, alt_a in items:
+                seq = chunk[w_start - min_s : w_end - min_s]
+                if check_ref and seq[rel_s:rel_e] != ref_a:
+                    mismatches += 1
+                ordered_ref[i] = seq
+                ordered_alt[i] = seq[:rel_s] + alt_a + seq[rel_e:]
+        else:
+            chrom_rec = genome[chrom]
+            for i, w_start, w_end, rel_s, rel_e, ref_a, alt_a in items:
+                seq = str(chrom_rec[w_start:w_end]).upper()
+                if check_ref and seq[rel_s:rel_e] != ref_a:
+                    mismatches += 1
+                ordered_ref[i] = seq
+                ordered_alt[i] = seq[:rel_s] + alt_a + seq[rel_e:]
+
+    valid_idx = np.flatnonzero(mask)
+    ref_seqs = [ordered_ref[i] for i in valid_idx.tolist()]
+    alt_seqs = [ordered_alt[i] for i in valid_idx.tolist()]
+    names = [str(names_in[i]) for i in valid_idx.tolist()]
 
     if mismatches:
         warnings.warn(
@@ -397,12 +451,14 @@ def extract_variants(
     chroms: list[str] | None = None,
     check_ref: bool = True,
     return_mask: bool = False,
+    one_hot: bool = False,
 ):
     """Extract centered REF and ALT sequences for VCF/TSV variants.
 
-    When all variants are SNPs/MNPs (same length), returns ``[N, 4, in_window]``
-    int8 one-hot arrays; when indels are present, returns lists of DNA strings
-    (directly accepted by ``model.score_variants(ref, alt)``).
+    When all variants are SNPs/MNPs (same length), returns ``[N, in_window]``
+    uint8 base codes by default (or ``[N, 4, in_window]`` int8 one-hot arrays
+    when ``one_hot=True``); when indels are present, returns lists of DNA
+    strings (directly accepted by ``model.score_variants(ref, alt)``).
     """
     ref_seqs, alt_seqs, _, mask = variant_sequences(
         variants, genome, in_window=in_window, chroms=chroms, check_ref=check_ref
@@ -411,24 +467,21 @@ def extract_variants(
     if has_indel:
         out = (ref_seqs, alt_seqs)
     elif ref_seqs:
-        ref_arr = np.ascontiguousarray(
-            np.stack(
-                [
-                    one_hot_encode(s, dtype=np.int8, allow_n=True, allow_other=True)
-                    for s in ref_seqs
-                ]
-            )
-        )
-        alt_arr = np.ascontiguousarray(
-            np.stack(
-                [
-                    one_hot_encode(s, dtype=np.int8, allow_n=True, allow_other=True)
-                    for s in alt_seqs
-                ]
-            )
-        )
+        if one_hot:
+            ref_arr = encode_one_hot_batch(
+                ref_seqs, dtype=np.int8, allow_n=True, allow_other=True
+            )[0]
+            alt_arr = encode_one_hot_batch(
+                alt_seqs, dtype=np.int8, allow_n=True, allow_other=True
+            )[0]
+        else:
+            ref_arr = encode_codes_batch(ref_seqs, allow_other=True)[0]
+            alt_arr = encode_codes_batch(alt_seqs, allow_other=True)[0]
         out = (ref_arr, alt_arr)
-    else:
+    elif one_hot:
         empty = np.zeros((0, 4, in_window), dtype=np.int8)
+        out = (empty, empty.copy())
+    else:
+        empty = np.zeros((0, in_window), dtype=np.uint8)
         out = (empty, empty.copy())
     return (*out, mask) if return_mask else out

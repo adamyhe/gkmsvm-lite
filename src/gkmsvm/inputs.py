@@ -31,7 +31,7 @@ def as_batch(x, lengths=None):
     Warns about sequences longer than LS-GKM reads."""
     import warnings
 
-    from gkmsvm.codec import encode_codes, to_codes
+    from gkmsvm.codec import encode_codes_batch, to_codes
 
     if isinstance(x, (list, tuple)):
         if lengths is not None:
@@ -39,15 +39,15 @@ def as_batch(x, lengths=None):
         if not len(x):
             raise ValueError("no sequences")
         if isinstance(x[0], str):
-            x = [encode_codes(s, allow_n=True) for s in x]
+            x, lengths = encode_codes_batch(x, allow_n=True)
         else:
             x = [to_codes(a[None])[0] for a in x]  # [4, L_i] one-hot or [L_i] codes
-        lens = np.array([a.shape[-1] for a in x], dtype=np.int64)
-        xp = get_array_module(x[0])
-        out = xp.zeros((len(x), int(lens.max())), dtype=xp.uint8)
-        for i, a in enumerate(x):
-            out[i, : a.shape[-1]] = a
-        x, lengths = out, lens
+            lens = np.array([a.shape[-1] for a in x], dtype=np.int64)
+            xp = get_array_module(x[0])
+            out = xp.zeros((len(x), int(lens.max())), dtype=xp.uint8)
+            for i, a in enumerate(x):
+                out[i, : a.shape[-1]] = a
+            x, lengths = out, lens
     else:
         x = to_codes(x)
     lengths = _uniform_or_lengths(lengths, x.shape)
