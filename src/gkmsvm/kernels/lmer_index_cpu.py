@@ -159,8 +159,20 @@ def _query_reduce_cpu(
     S = inv_ds.shape[0]
     rbf = not np.isnan(gamma)
     floor = np.exp(-gamma) if rbf else 1.0
+    # Skipping exp(0) wins only when acc is mostly zero (< ~40% nonzero,
+    # Poisson lambda < 0.5); above that, branch mispredictions on aj != 0.0
+    # outweigh saved exp() calls. Linear reduction is always faster branchless.
+    expected_hits = (
+        np.float64(W)
+        * np.float64(masks.shape[0])
+        * np.float64(offsets[n_lmers])
+        / (np.float64(n_lmers) * np.float64(S))
+        if S > 0 and n_lmers > 0
+        else 0.0
+    )
+    sparse_rbf = rbf and expected_hits < 0.5
     sum_coef = 0.0
-    if rbf:
+    if sparse_rbf:
         for j in range(S):
             sum_coef += coef[j]
     out = np.zeros(B)
@@ -174,7 +186,7 @@ def _query_reduce_cpu(
                     acc, bx[b, i], a, offsets, ids, vals, masks, weights, n_lmers
                 )
             scale = inv_dx[b]
-            if rbf:
+            if sparse_rbf:
                 total = sum_coef
                 g = gamma * scale
                 for j in range(S):
@@ -183,13 +195,18 @@ def _query_reduce_cpu(
                         total += coef[j] * (np.exp(g * aj * inv_ds[j]) - 1.0)
                         acc[j] = 0.0
                 total *= floor
+            elif rbf:
+                total = 0.0
+                g = gamma * scale
+                for j in range(S):
+                    total += coef[j] * np.exp(g * acc[j] * inv_ds[j])
+                    acc[j] = 0.0
+                total *= floor
             else:
                 total = 0.0
                 for j in range(S):
-                    aj = acc[j]
-                    if aj != 0.0:
-                        total += coef[j] * aj * inv_ds[j]
-                        acc[j] = 0.0
+                    total += coef[j] * acc[j] * inv_ds[j]
+                    acc[j] = 0.0
                 total *= scale
             out[b] = total
     return out
