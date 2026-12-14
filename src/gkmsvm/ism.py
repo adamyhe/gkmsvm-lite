@@ -257,8 +257,8 @@ _ISM_TABLE_METAL = """
     long total = (long)B * L;
     if ((long)idx >= total) return;
     int b = (int)((long)idx / L), p = (int)((long)idx - (long)b * L);
-    const device uint* row = bx + (long)b * W;
-    const device uchar* wb = w + (long)b * w_stride;
+    auto row = bx + (long)b * W;
+    auto wb = w + (long)b * w_stride;
     int a_s = max(0, p - l + 1), a_e = min(p + 1, W);
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     for (int i = a_s; i < a_e; i++) {

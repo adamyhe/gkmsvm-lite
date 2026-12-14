@@ -843,9 +843,9 @@ _METAL_MUTANT_DIAG = """
         return;
     }
 
-    const device uint* f = fwd + (long)b * W;
-    const device uint* r_row = rc + (long)b * W;
-    const device uchar* wb = w + (long)b * w_stride;
+    auto f = fwd + (long)b * W;
+    auto r_row = rc + (long)b * W;
+    auto wb = w + (long)b * w_stride;
     int m_len = a_e - a_s;
     int n_pairs = m_len * m_len;
 
