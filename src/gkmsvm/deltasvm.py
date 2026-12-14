@@ -200,6 +200,38 @@ extern "C" __global__ void deltasvm_vdelta_contig_cuda(
         out[b] = tot;
     }
 }
+
+extern "C" __global__ void deltasvm_gapped_cuda(
+    const unsigned char* __restrict__ x,
+    const int* __restrict__ combos,
+    const double* __restrict__ weights,
+    double* __restrict__ out, int B, int L, int l, int k, int n_combos)
+{
+    __shared__ double red[8];
+    int b = blockIdx.x;
+    if (b >= B) return;
+    int tid = threadIdx.x, nt = blockDim.x;
+    int W = L - l + 1;
+    long long total = (long long)W * n_combos;
+    const unsigned char* row = x + (long long)b * L;
+    double acc = 0.0;
+    for (long long idx = tid; idx < total; idx += nt) {
+        int w = (int)(idx / n_combos);
+        int c = (int)(idx - (long long)w * n_combos);
+        const int* comb = combos + c * k;
+        int kmer = 0;
+        for (int j = 0; j < k; j++) kmer = (kmer << 2) | (int)row[w + comb[j]];
+        acc += weights[kmer];
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int q = 0; q < (nt >> 5); q++) tot += red[q];
+        out[b] = tot;
+    }
+}
 """
 
 
@@ -363,8 +395,10 @@ class DeltaSVM(DeviceModel):
 
         if not self._on_gpu and not self._on_mlx:
             return self._score_strand_cpu(x, weights, verbose=verbose)
-        if self._on_gpu and self.k == self.l:
-            return self._score_contig_cuda(x, weights)
+        if self._on_gpu:
+            if self.k == self.l:
+                return self._score_contig_cuda(x, weights)
+            return self._score_gapped_cuda(x, weights)
         return self._score_strand_array(x, weights, verbose=verbose)
 
     def _score_strand_cpu(
@@ -432,6 +466,32 @@ class DeltaSVM(DeviceModel):
                     np.int32(B),
                     np.int32(L),
                     np.int32(self.k),
+                ),
+            )
+        return out[:, None]
+
+    def _score_gapped_cuda(self, x, weights):
+        """Zero-intermediate CUDA kernel for gapped k < l DeltaSVM."""
+        import cupy as cp
+
+        x_d = cp.ascontiguousarray(x, dtype=cp.uint8)
+        B, L = x_d.shape
+        out = cp.empty(B, dtype=cp.float64)
+        if B > 0:
+            combos_d = cp.ascontiguousarray(cp.asarray(self._combos, dtype=cp.int32))
+            _deltasvm_cuda_mod().get_function("deltasvm_gapped_cuda")(
+                (B,),
+                (256,),
+                (
+                    x_d,
+                    combos_d,
+                    cp.ascontiguousarray(weights, dtype=cp.float64),
+                    out,
+                    np.int32(B),
+                    np.int32(L),
+                    np.int32(self.l),
+                    np.int32(self.k),
+                    np.int32(len(self._combos)),
                 ),
             )
         return out[:, None]

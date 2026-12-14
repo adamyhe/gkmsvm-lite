@@ -105,7 +105,7 @@ def _table_raw_diff_cpu(packed, wx, table):
     return out
 
 
-_TABLE_RAW_CUDA = r"""
+_SVM_CUDA = r"""
 #define PAD_WINDOW 0xFFFFFFFFu
 
 extern "C" __global__ void table_raw_cuda(
@@ -114,40 +114,135 @@ extern "C" __global__ void table_raw_cuda(
     const double* __restrict__ table,
     double* __restrict__ out, int R, int W)
 {
+    __shared__ double red[8];
     int b = blockIdx.x;
     if (b >= R) return;
-    int tid = threadIdx.x;
+    int tid = threadIdx.x, nt = blockDim.x;
     const unsigned int* row = packed + (long long)b * W;
     const unsigned char* wb = w + (long long)b * w_stride;
     double acc = 0.0;
     if (weighted) {
-        for (int i = tid; i < W; i += blockDim.x) {
+        for (int i = tid; i < W; i += nt) {
             unsigned int u = row[i];
             if (u != PAD_WINDOW) acc += table[u] * (double)wb[i];
         }
     } else {
-        for (int i = tid; i < W; i += blockDim.x) {
+        for (int i = tid; i < W; i += nt) {
             unsigned int u = row[i];
             if (u != PAD_WINDOW) acc += table[u];
         }
     }
-    __shared__ double sdata[128];
-    sdata[tid] = acc;
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
     __syncthreads();
-    for (int s = 64; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
-        __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int q = 0; q < (nt >> 5); q++) tot += red[q];
+        out[b] = tot;
     }
-    if (tid == 0) out[b] = sdata[0];
+}
+
+extern "C" __global__ void table_raw_diff_cuda(
+    const unsigned int* __restrict__ packed,
+    const unsigned char* __restrict__ w, int w_stride, int weighted,
+    const double* __restrict__ table,
+    double* __restrict__ out, int n, int W)
+{
+    __shared__ double red[8];
+    int b = blockIdx.x;
+    if (b >= n) return;
+    int tid = threadIdx.x, nt = blockDim.x;
+    const unsigned int* rrow = packed + (long long)b * W;
+    const unsigned int* arow = packed + (long long)(n + b) * W;
+    const unsigned char* rw = w + (long long)b * w_stride;
+    const unsigned char* aw = w + (long long)(n + b) * w_stride;
+    double acc = 0.0;
+    if (weighted) {
+        for (int i = tid; i < W; i += nt) {
+            unsigned int r = rrow[i], a = arow[i];
+            unsigned char wr = rw[i], wa = aw[i];
+            if (r != a || wr != wa) {
+                if (a != PAD_WINDOW) acc += table[a] * (double)wa;
+                if (r != PAD_WINDOW) acc -= table[r] * (double)wr;
+            }
+        }
+    } else {
+        for (int i = tid; i < W; i += nt) {
+            unsigned int r = rrow[i], a = arow[i];
+            if (r != a) {
+                if (a != PAD_WINDOW) acc += table[a];
+                if (r != PAD_WINDOW) acc -= table[r];
+            }
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int q = 0; q < (nt >> 5); q++) tot += red[q];
+        out[b] = tot;
+    }
+}
+
+extern "C" __global__ void normalized_dot_cuda(
+    const double* __restrict__ raw,
+    const double* __restrict__ diag_x,
+    const double* __restrict__ diag_sv,
+    int normalize,
+    const double* __restrict__ coef,
+    double gamma, int has_rbf,
+    double* __restrict__ out, int B, int S)
+{
+    __shared__ double red[8];
+    int b = blockIdx.x;
+    if (b >= B) return;
+    int tid = threadIdx.x, nt = blockDim.x;
+    const double* row = raw + (long long)b * S;
+    double dx = normalize ? diag_x[b] : 1.0;
+    double acc = 0.0;
+    for (int s = tid; s < S; s += nt) {
+        double v = row[s];
+        if (normalize) {
+            double denom = sqrt(dx * diag_sv[s]);
+            if (denom < 1e-10) denom = 1e-10;
+            v /= denom;
+        }
+        if (has_rbf) v = exp(gamma * (v - 1.0));
+        acc += v * coef[s];
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if ((tid & 31) == 0) red[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int q = 0; q < (nt >> 5); q++) tot += red[q];
+        out[b] = tot;
+    }
 }
 """
 
 
 @cache
-def _cuda_table_raw():
+def _cuda_svm_mod():
     import cupy as cp
 
-    return cp.RawKernel(_TABLE_RAW_CUDA, "table_raw_cuda")
+    return cp.RawModule(code=_SVM_CUDA)
+
+
+@cache
+def _cuda_table_raw():
+    return _cuda_svm_mod().get_function("table_raw_cuda")
+
+
+@cache
+def _cuda_table_raw_diff():
+    return _cuda_svm_mod().get_function("table_raw_diff_cuda")
+
+
+@cache
+def _cuda_normalized_dot():
+    return _cuda_svm_mod().get_function("normalized_dot_cuda")
 
 
 @njit(parallel=True, cache=True)
@@ -588,6 +683,36 @@ class GkmSVM(DeviceModel):
                 float(gamma),
             )
             return out[:, None]
+        if not is_mlx(raw):
+            import cupy as cp
+
+            B, S = raw.shape
+            if B == 0:
+                return cp.empty((0, 1), dtype=cp.float64)
+            norm = diag_x is not None
+            has_rbf = not np.isnan(gamma)
+            out = cp.empty(B, dtype=cp.float64)
+            _cuda_normalized_dot()(
+                (B,),
+                (256,),
+                (
+                    cp.ascontiguousarray(raw, dtype=cp.float64),
+                    cp.ascontiguousarray(diag_x, dtype=cp.float64)
+                    if norm
+                    else cp.ones(1, dtype=cp.float64),
+                    cp.ascontiguousarray(self._sv_diag(), dtype=cp.float64)
+                    if norm
+                    else cp.ones(1, dtype=cp.float64),
+                    np.int32(1 if norm else 0),
+                    cp.ascontiguousarray(self.coefficients, dtype=cp.float64),
+                    np.float64(0.0 if not has_rbf else gamma),
+                    np.int32(1 if has_rbf else 0),
+                    out,
+                    np.int32(B),
+                    np.int32(S),
+                ),
+            )
+            return out[:, None]
         k = raw.astype(float_dtype(x))
         if diag_x is not None:
             k = k / xp.clip(
@@ -822,6 +947,36 @@ class GkmSVM(DeviceModel):
                 np.ascontiguousarray(table, dtype=np.float64),
             )
         n = packed.shape[0] // 2
+        if not is_mlx(packed):
+            import cupy as cp
+
+            if n == 0:
+                return cp.empty(0, dtype=cp.float64)
+            W = packed.shape[1]
+            wx = self.kernel.row_weights(packed)
+            weighted = wx is not None
+            w_d = (
+                cp.ascontiguousarray(cp.asarray(wx, dtype=cp.uint8))
+                if weighted
+                else cp.empty(1, dtype=cp.uint8)
+            )
+            w_stride = 0 if (not weighted or w_d.shape[0] == 1) else W
+            out = cp.empty(n, dtype=cp.float64)
+            _cuda_table_raw_diff()(
+                (n,),
+                (128,),
+                (
+                    cp.ascontiguousarray(packed, dtype=cp.uint32),
+                    w_d,
+                    np.int32(w_stride),
+                    np.int32(1 if weighted else 0),
+                    cp.ascontiguousarray(table, dtype=cp.float64),
+                    out,
+                    np.int32(n),
+                    np.int32(W),
+                ),
+            )
+            return out
         raw = self._table_raw(packed, table)
         return raw[n:] - raw[:n]
 
