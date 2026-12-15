@@ -1,13 +1,13 @@
 # gkm-SVM retrained on DART-Eval's Task 4 training chromosomes
-# commit: 376547d
-# date: 2026-12-09 02:23 UTC
-# host: sh04-06n09.int
+# commit: 1c192ed
+# date: 2026-12-14 07:58 UTC
+# host: sh02-13n08.int
 # command: dart_train.py --cell-line H1ESC --device cuda --work-dir data/dart-eval --model-output data/models/retrained/H1ESC.npz --output results/dart_retrained_train_H1ESC.tsv
-# cpu: Intel(R) Xeon(R) Gold 6426Y, 32 logical cores, 16 usable
-# versions: gkmsvm-lite 0.3.0rc1, python 3.11.17, numpy 2.2.6, numba 0.67.0 (16 threads, workqueue layer), cupy 14.2.0
-# slurm: job 55204113, partition akundaje, node sh04-06n09, constraint GPU_SKU:L40S&CPU_SKU:6426Y, exclusive 0
+# cpu: Intel(R) Xeon(R) CPU E5-2640 v4 @ 2.40GHz, 20 logical cores, 4 usable
+# versions: gkmsvm-lite 0.4.0rc1, python 3.11.17, numpy 2.2.6, numba 0.67.0 (4 threads, workqueue layer), cupy 14.2.0
+# slurm: job 55809334, partition owners, node sh02-13n08, constraint GPU_MEM:16GB|GPU_MEM:24GB|GPU_MEM:32GB|GPU_MEM:40GB|GPU_MEM:48GB|GPU_MEM:80GB|GPU_MEM:141GB, exclusive 0
 # device: cuda
-# gpu: NVIDIA L40S (45 GB, CC 8.9, CUDA driver 12.4)
+# gpu: Tesla P40 (22 GB, CC 6.1, CUDA driver 12.4)
 # model: H1ESC.npz
 # seq_len: 300
 # kernel_type: estimated
@@ -16,4 +16,4 @@
 # d: 3
 # C: 1.0
 cell_line	n_pos	n_neg	n_idr_train	n_nonpeaks_train	n_sv	train_s
-H1ESC	10000	10000	35423	126047	9198	10.090901656076312
+H1ESC	10000	10000	35423	126047	9198	22.61274428293109

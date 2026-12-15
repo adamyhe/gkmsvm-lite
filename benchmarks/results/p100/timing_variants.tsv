@@ -1,11 +1,11 @@
 # dsQTL variant scoring time
-# commit: 376547d
-# date: 2026-12-09 08:14 UTC
-# host: sh04-10n14.int
+# commit: 1c192ed
+# date: 2026-12-14 10:50 UTC
+# host: sh04-06n16.int
 # command: timing_variants.py --device cpu --conda-env lsgkm --lsgkm-bin /home/groups/akundaje/ayhe/src/lsgkm/bin --mlsgkm-bin /home/groups/akundaje/ayhe/src/mLS-GKM/bin --threads 16 --arrays results/parts/timing_variants.arrays --output results/parts/timing_variants.cpu.tsv
 # cpu: AMD EPYC 9384X 32-Core Processor, 64 logical cores, 64 usable
-# versions: gkmsvm-lite 0.3.0rc1, python 3.11.17, numpy 2.2.6, numba 0.67.0 (16 threads, workqueue layer), cupy 14.2.0
-# slurm: job 55200645, partition owners, node sh04-10n14, constraint CPU_SKU:9384X, exclusive 1
+# versions: gkmsvm-lite 0.4.0rc1, python 3.11.17, numpy 2.2.6, numba 0.67.0 (16 threads, workqueue layer), cupy 14.2.0
+# slurm: job 55809317, partition akundaje, node sh04-06n16, constraint CPU_SKU:9384X, exclusive 1
 # device: cuda
 # model: gkmsvm_t3_l10_k6_d3_c10_g2_t16_negset1.model.txt
 # n_variants: 28309
@@ -14,34 +14,34 @@
 # lsgkm: gkmpredict: ls-gkm 0.1.1 (bioconda) (/home/groups/akundaje/ayhe/envs/lsgkm/bin/gkmpredict); gkmexplain: source build (/home/groups/akundaje/ayhe/src/lsgkm/bin/gkmexplain)
 # mlsgkm: mLS-GKM 2bb06be
 # binaries: {"LS-GKM": {"gkmpredict": "/home/groups/akundaje/ayhe/envs/lsgkm/bin/gkmpredict", "gkmexplain": "/home/groups/akundaje/ayhe/src/lsgkm/bin/gkmexplain"}, "mLS-GKM": {"gkmpredict": "/home/groups/akundaje/ayhe/src/mLS-GKM/bin/gkmpredict", "gkmexplain": "/home/groups/akundaje/ayhe/src/mLS-GKM/bin/gkmexplain"}}
-# gpu_date: 2026-12-09 07:08 UTC
+# gpu_date: 2026-12-14 07:15 UTC
 # gpu_host: sh02-12n07.int
 # gpu_command: timing_variants.py --device cuda --gpu-only --threads 16 --arrays results/p100/parts/timing_variants.arrays --output results/p100/parts/timing_variants.gpu.tsv
-# gpu_cpu: Intel(R) Xeon(R) CPU E5-2640 v4 @ 2.40GHz, 20 logical cores, 16 usable
-# gpu_slurm: job 55210791, partition akundaje, node sh02-12n07, constraint GPU_SKU:P100_PCIE&CPU_SKU:E5-2640v4, exclusive 0
+# gpu_cpu: Intel(R) Xeon(R) CPU E5-2640 v4 @ 2.40GHz, 20 logical cores, 20 usable
+# gpu_slurm: job 55809410, partition akundaje, node sh02-12n07, constraint GPU_SKU:P100_PCIE&CPU_SKU:E5-2640v4, exclusive 1
 # gpu: Tesla P100-PCIE-16GB (16 GB, CC 6.0, CUDA driver 12.4)
 # parts: cpu timing_variants.cpu.tsv, gpu timing_variants.gpu.tsv
 method	implementation	device	threads	n_items	status	wall_s	compute_s	peak_rss_mb	gpu_pool_mb	max_abs_diff	jit_compiles
-ISM	LS-GKM	cpu	16	28309	ok	436.98487722687423	436.98487722687423	263.92578125			
-ISM	LS-GKM	cpu	1	28309	ok	1232.8510894328356	1232.8510894328356	255.3671875		0.0	
-ISM	mLS-GKM	cpu	16	28309	ok	116.23389963433146	116.23389963433146	268.15625		0.0	
-ISM	mLS-GKM	cpu	1	28309	ok	1269.18137696106	1269.18137696106	255.83203125		0.0	
-ISM	gkmsvm-lite	cpu	16	28309	ok	29.701247207820412	27.82897788938135	747.09375		9.95420582649252e-06	0.0
-ISM	gkmsvm-lite	cpu	1	28309	ok	329.5877174427733	325.8242840114981	747.0390625		9.95420582649252e-06	0.0
-GkmExplain	LS-GKM	cpu	1	28309	ok	1544.3522668173537	1544.3522668173537	258.3671875			
-GkmExplain	mLS-GKM	cpu	16	28309	ok	175.30531398952007	175.30531398952007	316.30078125		0.0	
-GkmExplain	mLS-GKM	cpu	1	28309	ok	2161.5808096742257	2161.5808096742257	258.87109375		0.0	
-GkmExplain	gkmsvm-lite	cpu	16	28309	ok	29.780610718764365	28.008053125813603	747.1953125		4.96014826989466e-06	0.0
-GkmExplain	gkmsvm-lite	cpu	1	28309	ok	336.02934564836323	332.3292291946709	747.0234375		4.96014826989466e-06	0.0
-deltaSVM	LS-GKM	cpu	16	524800	ok	1941.0760401934383	1941.0760401934383	263.859375			
-deltaSVM	LS-GKM	cpu	1	524800	ok	458.4165234966204	458.4165234966204	255.3515625		0.0	
-deltaSVM	mLS-GKM	cpu	16	524800	ok	47.88274207524955	47.88274207524955	273.78515625		0.0	
-deltaSVM	mLS-GKM	cpu	1	524800	ok	460.317461270839	460.317461270839	263.3203125		0.0	
-deltaSVM	gkmsvm-lite	cpu	16	1048576	ok	21.86268367804587	20.101145417429507	747.2890625		4.999881415335139e-06	0.0
-deltaSVM	gkmsvm-lite	cpu	1	1048576	ok	275.766847062856	272.1621862966567	747.27734375		4.999881415335139e-06	0.0
-deltaSVM scoring	gkmsvm-lite	cpu	16	28309	ok	1.0504591586068273	0.0294319596141576	314.91015625			0.0
-deltaSVM scoring	gkmsvm-lite	cpu	1	28309	ok	1.0502878297120333	0.0416548205539584	315.01171875			0.0
-ISM	gkmsvm-lite	cuda		28309	ok	16.401733330916613	11.039546269923449	894.83984375	264.94775390625	9.954205825708426e-06	0.0
-GkmExplain	gkmsvm-lite	cuda		28309	ok	17.194497707299888	12.045541042927653	894.98828125	264.94775390625	4.96014828388347e-06	0.0
-deltaSVM	gkmsvm-lite	cuda		1048576	ok	16.99720513401553	11.470020466018468	954.24609375	392.74072265625	4.999881261458228e-06	0.0
-deltaSVM scoring	gkmsvm-lite	cuda		28309	ok	2.5207088072784245	0.0547802532091736	484.19140625	97.1064453125		0.0
+ISM	LS-GKM	cpu	16	28309	ok	445.592667452991	445.592667452991	264.02734375			
+ISM	LS-GKM	cpu	1	28309	ok	1233.214049760718	1233.214049760718	255.3671875		0.0	
+ISM	mLS-GKM	cpu	16	28309	ok	116.32908311998472	116.32908311998472	268.1640625		0.0	
+ISM	mLS-GKM	cpu	1	28309	ok	1241.8634399240837	1241.8634399240837	255.83203125		0.0	
+ISM	gkmsvm-lite	cpu	16	28309	ok	24.107532964088023	22.9854547646828	473.2109375		9.95420582649252e-06	0.0
+ISM	gkmsvm-lite	cpu	1	28309	ok	308.1964075709693	304.9364377427846	465.5703125		9.95420582649252e-06	0.0
+GkmExplain	LS-GKM	cpu	1	28309	ok	1560.789165660739	1560.789165660739	258.3671875			
+GkmExplain	mLS-GKM	cpu	16	28309	ok	176.39621115103364	176.39621115103364	316.49609375		0.0	
+GkmExplain	mLS-GKM	cpu	1	28309	ok	2118.227800783236	2118.227800783236	258.87109375		0.0	
+GkmExplain	gkmsvm-lite	cpu	16	28309	ok	23.586411602795124	22.44014341523871	472.28125		4.96014826989466e-06	0.0
+GkmExplain	gkmsvm-lite	cpu	1	28309	ok	268.585053935647	265.527356156148	465.58203125		4.96014826989466e-06	0.0
+deltaSVM	LS-GKM	cpu	16	524800	ok	2037.5934824268331	2037.5934824268331	263.86328125			
+deltaSVM	LS-GKM	cpu	1	524800	ok	462.6889489227906	462.6889489227906	255.3515625		0.0	
+deltaSVM	mLS-GKM	cpu	16	524800	ok	44.78767452389002	44.78767452389002	273.77734375		0.0	
+deltaSVM	mLS-GKM	cpu	1	524800	ok	461.49978222418576	461.49978222418576	263.31640625		0.0	
+deltaSVM	gkmsvm-lite	cpu	16	1048576	ok	17.845053364988416	16.70848136814311	477.83203125		4.999881185518973e-06	0.0
+deltaSVM	gkmsvm-lite	cpu	1	1048576	ok	240.520465281792	237.48374826321376	474.05078125		4.999881185518973e-06	0.0
+deltaSVM scoring	gkmsvm-lite	cpu	16	28309	ok	0.8292054063640535	0.0028765308670699	294.90625			0.0
+deltaSVM scoring	gkmsvm-lite	cpu	1	28309	ok	0.8697752831503749	0.006309303920716	295.98046875			0.0
+ISM	gkmsvm-lite	cuda		28309	ok	11.785350429825485	8.171903010923415	611.51171875	183.22900390625	9.954205825290358e-06	0.0
+GkmExplain	gkmsvm-lite	cuda		28309	ok	13.137528641149402	9.35473483009264	611.40234375	183.4765625	4.96014828388347e-06	0.0
+deltaSVM	gkmsvm-lite	cuda		1048576	ok	14.073009656276554	9.813595436047764	614.22265625	255.1044921875	4.999881261458228e-06	0.0
+deltaSVM scoring	gkmsvm-lite	cuda		28309	ok	2.213315943721682	0.0027618743479251	445.6953125	9.244140625		0.0

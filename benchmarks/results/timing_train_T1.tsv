@@ -1,11 +1,11 @@
 # gkmsvm-lite vs LS-GKM C timing comparison
-# commit: 376547d
-# date: 2026-12-09 02:03 UTC
-# host: sh04-05n16.int
+# commit: 1c192ed
+# date: 2026-12-14 23:17 UTC
+# host: sh04-06n16.int
 # command: timing_train.py --conda-env lsgkm --lsgkm-bin /home/groups/akundaje/ayhe/src/lsgkm/bin --mlsgkm-bin /home/groups/akundaje/ayhe/src/mLS-GKM/bin --device cpu --sizes 500,1000,2000,5000,10000,20000 --threads 1 --output results/timing_train_T1.tsv
 # cpu: AMD EPYC 9384X 32-Core Processor, 64 logical cores, 64 usable
-# versions: gkmsvm-lite 0.3.0rc1, python 3.11.17, numpy 2.2.6, numba 0.67.0 (1 threads, workqueue layer), cupy 14.2.0
-# slurm: job 55200642, partition akundaje, node sh04-05n16, constraint CPU_SKU:9384X, exclusive 1
+# versions: gkmsvm-lite 0.4.0rc1, python 3.11.17, numpy 2.2.6, numba 0.67.0 (1 threads, workqueue layer), cupy 14.2.0
+# slurm: job 55809320, partition akundaje, node sh04-06n16, constraint CPU_SKU:9384X, exclusive 1
 # device: cpu
 # kernel: -t 2 -l 11 -k 7 -d 3
 # lsgkm: gkmtrain: ls-gkm 0.1.1 (bioconda) (/home/groups/akundaje/ayhe/envs/lsgkm/bin/gkmtrain); gkmpredict: ls-gkm 0.1.1 (bioconda) (/home/groups/akundaje/ayhe/envs/lsgkm/bin/gkmpredict)
@@ -18,18 +18,18 @@
 
 ## Training
 N	seq_len	gram_gb	t_lsgkm_train	t_lite_cpu_train	t_lite_cpu_smo_train	t_lite_gpu_train	t_lite_gpu_smo_train	mem_lsgkm_mb	mem_lite_cpu_mb	mem_lite_cpu_smo_mb	mem_lite_gpu_mb	mem_lite_gpu_smo_mb	n_sv_lsgkm	n_sv_lite	t_lite_cpu_gram	t_lite_gpu_gram	lsgkm_cache_mb
-500	300	0.002	14.89	3.75	NA	NA	NA	82	NA	NA	NA	NA	500	500	3.74	NA	NA
-1000	300	0.007	38.67	7.62	NA	NA	NA	94	NA	NA	NA	NA	997	997	7.60	NA	NA
-2000	300	0.030	97.95	21.14	NA	NA	NA	122	NA	NA	NA	NA	1968	1968	21.09	NA	NA
-5000	300	0.186	319.58	84.96	NA	NA	NA	236	NA	NA	NA	NA	4597	4597	84.69	NA	NA
-10000	300	0.745	2080.85	235.13	NA	NA	NA	307	NA	NA	NA	NA	8511	8512	233.74	NA	NA
-20000	300	2.980	4879.37	670.08	NA	NA	NA	420	NA	NA	NA	NA	15087	15087	664.08	NA	NA
+500	300	0.002	14.94	2.86	NA	NA	NA	82	NA	NA	NA	NA	500	500	2.85	NA	NA
+1000	300	0.007	38.81	6.89	NA	NA	NA	94	NA	NA	NA	NA	997	997	6.87	NA	NA
+2000	300	0.030	98.08	19.71	NA	NA	NA	122	NA	NA	NA	NA	1968	1968	19.67	NA	NA
+5000	300	0.186	312.71	78.67	NA	NA	NA	236	NA	NA	NA	NA	4597	4597	78.42	NA	NA
+10000	300	0.745	2078.68	206.92	NA	NA	NA	307	NA	NA	NA	NA	8511	8512	205.44	NA	NA
+20000	300	2.980	4877.88	568.86	NA	NA	NA	420	NA	NA	NA	NA	15087	15087	563.05	NA	NA
 
 ## Inference
 N_train	n_sv	n_test	t_lsgkm_infer	t_lite_cpu_infer	t_lite_gpu_infer	t_mlsgkm_infer
-500	500	1000	42.342	0.192	NA	42.280
-1000	997	1000	42.516	0.219	NA	42.442
-2000	1968	1000	42.593	0.272	NA	42.640
-5000	4597	1000	43.122	0.437	NA	43.083
-10000	8512	1000	43.679	0.645	NA	43.711
-20000	15087	1000	44.801	1.052	NA	44.792
+500	500	1000	42.412	0.143	NA	42.282
+1000	997	1000	42.527	0.171	NA	42.452
+2000	1968	1000	42.584	0.259	NA	42.667
+5000	4597	1000	43.090	0.394	NA	42.947
+10000	8512	1000	43.735	0.607	NA	43.728
+20000	15087	1000	44.788	0.973	NA	44.794
