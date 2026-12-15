@@ -2,6 +2,7 @@
 # One Sherlock benchmark job, submitted by submit.sh (which sets the hardware):
 #   job.sh setup [s3b]          envs, install, tests, data downloads
 #   job.sh cpu|gpu <targets>    timing parts, on the fixed CPU or GPU hardware
+#   job.sh copy                 primary run's CPU parts into results/$SET (--gpu-only)
 #   job.sh merge <panels>       merge each panel's CPU and GPU parts
 #   job.sh other <targets>      panels that time nothing (agreement, AUPRC, ...)
 # Results go to $BENCH_REPO/benchmarks/results/, on the filesystem the checkout is on.
@@ -9,6 +10,30 @@ set -euo pipefail
 : "${BENCH_REPO:?set by submit.sh}"
 HW=$1
 shift
+
+if [[ $HW == copy ]]; then
+    # Secondary GPU set (submit.sh --gpu-only --set): the primary run's CPU parts,
+    # CPU score arrays and CPU-only tables into results/$SET, so its merges
+    # combine them with this set's GPU parts. Only CPU arrays (reference_*,
+    # *_cpu.npy, scores_lsgkm*), so this set's CUDA arrays are never overwritten;
+    # cp -p keeps mtimes, so make sees the parts as current.
+    : "${SET:?copy needs SET}"
+    SRC="$BENCH_REPO/benchmarks/results${QUICK:+/quick}"
+    DST="$SRC/$SET"
+    mkdir -p "$DST/parts"
+    cp -p "$SRC"/parts/*.cpu.tsv "$DST/parts/"
+    for d in "$SRC"/parts/*.arrays; do
+        [[ -d $d ]] || continue
+        mkdir -p "$DST/parts/$(basename "$d")"
+        find "$d" -maxdepth 1 -type f \( -name 'reference_*' -o -name '*_cpu.npy' \
+            -o -name 'scores_lsgkm*' \) -exec cp -p {} "$DST/parts/$(basename "$d")/" \;
+    done
+    for f in timing_train_T1.tsv training_memory_cpu.tsv; do
+        [[ -e $SRC/$f ]] && cp -p "$SRC/$f" "$DST/"
+    done
+    ls -la "$DST" "$DST/parts"
+    exit 0
+fi
 # shellcheck source=env.sh
 source "$BENCH_REPO/benchmarks/sherlock/env.sh"
 export BENCH_HW=$HW
@@ -26,7 +51,15 @@ mkdir -p "$TMPDIR" "$NUMBA_CACHE_DIR" "$CUPY_CACHE_DIR"
 if [[ -n ${SLURM_JOB_ID:-} ]]; then
     JOBINFO=$(scontrol show job "$SLURM_JOB_ID")
     BENCH_CONSTRAINT=$(grep -oP '\bFeatures=\K\S+' <<<"$JOBINFO" | grep -v '^(null)$' || true)
-    BENCH_EXCLUSIVE=$(grep -q 'OverSubscribe=NO' <<<"$JOBINFO" && echo 1 || echo 0)
+    # A whole node: --exclusive (OverSubscribe=NO), or every CPU of the node,
+    # which submit.sh requests where --exclusive is ignored
+    BENCH_EXCLUSIVE=0
+    if grep -q 'OverSubscribe=NO' <<<"$JOBINFO"; then
+        BENCH_EXCLUSIVE=1
+    elif [[ $(grep -oP '\bNumCPUs=\K[0-9]+' <<<"$JOBINFO") == \
+            "$(scontrol show node "${SLURMD_NODENAME:-$(hostname -s)}" | grep -oP '\bCPUTot=\K[0-9]+')" ]]; then
+        BENCH_EXCLUSIVE=1
+    fi
     export BENCH_CONSTRAINT BENCH_EXCLUSIVE
 fi
 echo ">>> $(hostname) job ${SLURM_JOB_ID:-?} ($HW): $*"
@@ -79,8 +112,9 @@ MAKE_VARS=(SPLIT=1 DEVICE="$DEVICE" THREADS="${THREADS:-16}" LSGKM_ENV="$LSGKM_E
 [[ -d $MLSGKM_BIN ]] && MAKE_VARS+=(MLSGKM_BIN="$MLSGKM_BIN")
 [[ -n ${SET:-} ]] && MAKE_VARS+=(SET="$SET")
 [[ -n ${QUICK:-} ]] && MAKE_VARS+=(QUICK=1)
-# Panels that time nothing are independent: one failing doesn't stop the rest
-[[ $HW == other ]] && MAKE_VARS+=(-k)
+# A job's targets (several timing parts, or the panels that time nothing) are
+# independent: one failing doesn't stop the rest
+MAKE_VARS+=(-k)
 echo ">>> make $* ${MAKE_VARS[*]}"
 make "$@" "${MAKE_VARS[@]}"
 date

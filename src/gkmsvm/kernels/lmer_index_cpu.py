@@ -4,7 +4,50 @@ and the fused query + reduce, mutation impact and ISM passes."""
 from __future__ import annotations
 
 import numpy as np
-from numba import njit, prange
+from llvmlite import ir
+from numba import njit, prange, types
+from numba.extending import intrinsic
+
+
+@intrinsic
+def _i64_as_f64(typingctx, val):
+    """Bit-cast int64 to float64 (single instruction, auto-vectorizes in LLVM)."""
+    sig = types.float64(types.int64)
+
+    def codegen(context, builder, sig, args):
+        return builder.bitcast(args[0], ir.DoubleType())
+
+    return sig, codegen
+
+
+@njit(inline="always")
+def _fast_exp_f64(x):
+    """Branchless IEEE-754 float64 exp(x) for Numba loops (~1e-15 rel err).
+
+    Numba lowers ``np.exp`` inside ``@njit`` to scalar ``libm`` ``exp`` calls
+    (preventing SIMD vectorization unless Intel SVML is installed). Cody-Waite
+    range reduction plus a degree-12 Horner polynomial and an integer exponent
+    bit-cast compiles to pure AVX-512 / AVX2 / NEON instructions with zero
+    library calls and exact ``1.0`` at ``x == 0.0``.
+    """
+    xc = min(max(x, -710.0), 710.0)
+    n = np.floor(xc * 1.44269504088896340736 + 0.5)
+    r = (xc - n * 0.693147180369123816490) - n * 1.90821492927058770002e-10
+    p = 1.0 / 479001600.0
+    p = p * r + 1.0 / 39916800.0
+    p = p * r + 1.0 / 3628800.0
+    p = p * r + 1.0 / 362880.0
+    p = p * r + 1.0 / 40320.0
+    p = p * r + 1.0 / 5040.0
+    p = p * r + 1.0 / 720.0
+    p = p * r + 1.0 / 120.0
+    p = p * r + 1.0 / 24.0
+    p = p * r + 1.0 / 6.0
+    p = p * r + 0.5
+    p = p * r + 1.0
+    p = p * r + 1.0
+    e = min(max(np.int64(n) + np.int64(1023), np.int64(0)), np.int64(2047))
+    return p * _i64_as_f64(e << np.int64(52))
 
 
 @njit(cache=True)
@@ -159,10 +202,6 @@ def _query_reduce_cpu(
     S = inv_ds.shape[0]
     rbf = not np.isnan(gamma)
     floor = np.exp(-gamma) if rbf else 1.0
-    sum_coef = 0.0
-    if rbf:
-        for j in range(S):
-            sum_coef += coef[j]
     out = np.zeros(B)
     for task in prange(n_tasks):
         acc = np.zeros(S)
@@ -174,22 +213,17 @@ def _query_reduce_cpu(
                     acc, bx[b, i], a, offsets, ids, vals, masks, weights, n_lmers
                 )
             scale = inv_dx[b]
+            total = 0.0
             if rbf:
-                total = sum_coef
                 g = gamma * scale
                 for j in range(S):
-                    aj = acc[j]
-                    if aj != 0.0:
-                        total += coef[j] * (np.exp(g * aj * inv_ds[j]) - 1.0)
-                        acc[j] = 0.0
+                    total += coef[j] * _fast_exp_f64(g * acc[j] * inv_ds[j])
+                    acc[j] = 0.0
                 total *= floor
             else:
-                total = 0.0
                 for j in range(S):
-                    aj = acc[j]
-                    if aj != 0.0:
-                        total += coef[j] * aj * inv_ds[j]
-                        acc[j] = 0.0
+                    total += coef[j] * acc[j] * inv_ds[j]
+                    acc[j] = 0.0
                 total *= scale
             out[b] = total
     return out
@@ -262,7 +296,7 @@ def _query_impact_cpu(
                     if rbf:
                         k = acc[j] * z
                         dk = (
-                            dk * (np.exp(gamma * (k - 1.0)) - floor) / k
+                            dk * (_fast_exp_f64(gamma * (k - 1.0)) - floor) / k
                             if k > 0
                             else 0.0
                         )
@@ -325,8 +359,20 @@ def _query_variant_delta_cpu(
         acc = np.zeros(S)
         delta = np.zeros(S)
         for b in range(task, n, n_tasks):
+            dr = inv_dr[b]
+            da = inv_da[b]
             wr = wx[min(np.int64(b), wx.shape[0] - 1)]
             wa = wx[min(np.int64(n + b), wx.shape[0] - 1)]
+            if dr == da:
+                same = True
+                for i in range(W):
+                    ar = wr[i] if wr.shape[0] > 0 else 1.0
+                    aa = wa[i] if wa.shape[0] > 0 else 1.0
+                    if bx[b, i] != bx[n + b, i] or ar != aa:
+                        same = False
+                        break
+                if same:
+                    continue
             for i in range(W):
                 r = bx[b, i]
                 a = bx[n + b, i]
@@ -341,33 +387,26 @@ def _query_variant_delta_cpu(
                     )
                 else:
                     _add_window(acc, r, ar, offsets, ids, vals, masks, weights, n_lmers)
-            dr = inv_dr[b]
-            da = inv_da[b]
             total = 0.0
             if rbf:
                 gr = gamma * dr
                 ga = gamma * da
                 for j in range(S):
                     kr = acc[j]
-                    dk = delta[j]
-                    if kr != 0.0 or dk != 0.0:
-                        ka = kr + dk
-                        ds = inv_ds[j]
-                        fr = np.exp(gr * kr * ds) if kr != 0.0 else 1.0
-                        fa = np.exp(ga * ka * ds) if ka != 0.0 else 1.0
-                        total += coef[j] * (fa - fr)
-                        acc[j] = 0.0
-                        delta[j] = 0.0
+                    ka = kr + delta[j]
+                    ds = inv_ds[j]
+                    total += coef[j] * (
+                        _fast_exp_f64(ga * ka * ds) - _fast_exp_f64(gr * kr * ds)
+                    )
+                    acc[j] = 0.0
+                    delta[j] = 0.0
                 total *= floor
             else:
                 dd = da - dr
                 for j in range(S):
-                    kr = acc[j]
-                    dk = delta[j]
-                    if kr != 0.0 or dk != 0.0:
-                        total += coef[j] * (dk * da + kr * dd) * inv_ds[j]
-                        acc[j] = 0.0
-                        delta[j] = 0.0
+                    total += coef[j] * (delta[j] * da + acc[j] * dd) * inv_ds[j]
+                    acc[j] = 0.0
+                    delta[j] = 0.0
             out[b] = total
     return out
 
@@ -438,13 +477,10 @@ def _query_mutants_cpu(
             if rbf:
                 g_ref = gamma * dx
                 for j in range(S):
-                    rj = ref[b, j]
-                    f_ref[j] = np.exp(g_ref * rj * inv_ds[j]) if rj != 0.0 else 1.0
+                    f_ref[j] = _fast_exp_f64(g_ref * ref[b, j] * inv_ds[j])
             else:
                 for j in range(S):
-                    rj = ref[b, j]
-                    if rj != 0.0:
-                        raw_ref += coef[j] * inv_ds[j] * rj
+                    raw_ref += coef[j] * inv_ds[j] * ref[b, j]
             d_old[:] = 0.0
             _add_hits(
                 d_old,
@@ -502,11 +538,9 @@ def _query_mutants_cpu(
                             g = gamma * scale
                             total = 0.0
                             for j in range(S):
-                                rj = ref[b, j]
-                                if rj != 0.0:
-                                    total += coef[j] * (
-                                        np.exp(g * rj * inv_ds[j]) - f_ref[j]
-                                    )
+                                total += coef[j] * (
+                                    _fast_exp_f64(g * ref[b, j] * inv_ds[j]) - f_ref[j]
+                                )
                             out[v, p, b] = floor * total
                         else:
                             out[v, p, b] = raw_ref * (scale - dx)
@@ -530,15 +564,13 @@ def _query_mutants_cpu(
                         for j in range(S):
                             kj = ref[b, j] + tmp[j]
                             total += coef[j] * (
-                                np.exp(g * kj * inv_ds[j]) - f_ref[j]
+                                _fast_exp_f64(g * kj * inv_ds[j]) - f_ref[j]
                             )
                         out[v, p, b] = floor * total
                     else:
                         dk_dot = 0.0
                         for j in range(S):
-                            tj = tmp[j]
-                            if tj != 0.0:
-                                dk_dot += coef[j] * inv_ds[j] * tj
+                            dk_dot += coef[j] * inv_ds[j] * tmp[j]
                         out[v, p, b] = scale * dk_dot + raw_ref * (scale - dx)
     return out
 

@@ -275,3 +275,38 @@ def test_score_variants_empty_and_uniform_short():
             )
         assert got_short.shape == (2, 1)
         assert np.isnan(got_short).all()
+
+
+def test_fast_exp_f64_accuracy_and_bounds():
+    """SIMD _fast_exp_f64 matches np.exp to ~1e-15 across normal float64 range
+    and handles zero, underflow, and overflow cleanly."""
+    from numba import njit
+
+    from gkmsvm.kernels.lmer_index_cpu import _fast_exp_f64
+
+    @njit(fastmath={"nsz", "arcp", "contract", "reassoc"})
+    def _eval(xs):
+        out = np.empty_like(xs)
+        for i in range(xs.shape[0]):
+            out[i] = _fast_exp_f64(xs[i])
+        return out
+
+    xs = np.concatenate(
+        [
+            np.linspace(-20.0, 20.0, 2001),
+            np.linspace(-708.0, 709.0, 2001),
+            np.array([0.0]),
+        ]
+    )
+    got = _eval(xs)
+    ref = np.exp(xs)
+    # Tight (< 1e-15) across the RBF range [-20, 20]; < 1e-13 across [-708, 709]
+    np.testing.assert_allclose(got[:2001], ref[:2001], rtol=2e-15, atol=0.0)
+    np.testing.assert_allclose(got[2001:-1], ref[2001:-1], rtol=1e-13, atol=0.0)
+    assert got[-1] == 1.0
+
+    # Underflow and overflow bounds
+    edge = _eval(np.array([-1e6, -710.0, 710.0, 1e6]))
+    assert edge[0] == 0.0 and edge[1] == 0.0
+    assert np.isinf(edge[2]) and edge[2] > 0
+    assert np.isinf(edge[3]) and edge[3] > 0

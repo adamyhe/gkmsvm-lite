@@ -1,15 +1,15 @@
 # DART-Eval, task vep
-# commit: 376547d
-# date: 2026-12-09 02:51 UTC
-# host: sh04-06n09.int
+# commit: 1c192ed
+# date: 2026-12-14 08:52 UTC
+# host: sh02-13n08.int
 # command: dart_eval.py -m data/models/retrained/GM12878.npz --task vep --vep-tasks all --vep-method gkmexplain --device cuda --work-dir data/dart-eval --output results/dart_retrained_task5_GM12878.tsv -v
-# cpu: Intel(R) Xeon(R) Gold 6426Y, 32 logical cores, 16 usable
-# versions: gkmsvm-lite 0.3.0rc1, python 3.11.17, numpy 2.2.6, numba 0.67.0 (16 threads, workqueue layer), cupy 14.2.0
-# slurm: job 55204113, partition akundaje, node sh04-06n09, constraint GPU_SKU:L40S&CPU_SKU:6426Y, exclusive 0
+# cpu: Intel(R) Xeon(R) CPU E5-2640 v4 @ 2.40GHz, 20 logical cores, 4 usable
+# versions: gkmsvm-lite 0.4.0rc1, python 3.11.17, numpy 2.2.6, numba 0.67.0 (4 threads, workqueue layer), cupy 14.2.0
+# slurm: job 55809334, partition owners, node sh02-13n08, constraint GPU_MEM:16GB|GPU_MEM:24GB|GPU_MEM:32GB|GPU_MEM:40GB|GPU_MEM:48GB|GPU_MEM:80GB|GPU_MEM:141GB, exclusive 0
 # device: cuda
-# gpu: NVIDIA L40S (45 GB, CC 8.9, CUDA driver 12.4)
+# gpu: Tesla P40 (22 GB, CC 6.1, CUDA driver 12.4)
 # model: GM12878.npz
 # vep_method: gkmexplain
 n_sig	n_ctrl	auroc	auprc	auprc_baseline	method	pearson_effect	spearman_effect	task	elapsed
-560	26813	0.6133612560005541	0.06029021442585094	0.020458115661418187	gkmexplain	0.5544729389831089	0.522909274695101	dsQTL	4.093131223926321
-6821	77999	0.613342339472176	0.16889025671985597	0.08041735439754776	gkmexplain	0.5322501616880619	0.5097588834428898	caQTL	6.84350711107254
+560	26813	0.6133612560005541	0.06029021442585094	0.020458115661418187	gkmexplain	0.5544729389831089	0.522909274695101	dsQTL	3.061531738843769
+6821	77999	0.613342339472176	0.16889025671985597	0.08041735439754776	gkmexplain	0.5322501616880622	0.5097588834428898	caQTL	1.5666945539414883
