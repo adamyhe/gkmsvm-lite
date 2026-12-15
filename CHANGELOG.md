@@ -5,6 +5,8 @@ All notable changes to gkmsvm-lite are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
 ### Breaking changes
 
 - Dropped Python 3.10 support (`requires-python = ">=3.11"`, matching Python 3.10's October 2026 EOL); CI and wheel builds now cover Python 3.11–3.14.
@@ -22,7 +24,7 @@ All notable changes to gkmsvm-lite are documented here. The format follows
 - **l-mer index, Gram, and mutation impact** (`kernels/lmer_index*.py`, `gram.py`, `explain/impact.py`):
   - Direct 2-pass Numba CSR builder (1.22× faster, zero temporary key/id copies), cached `neighbor_masks`, and compact `int32` offsets (`total < 2^31`) + `uint16` SV ids (`S <= 65,535`) with typed CUDA kernels (2.0× smaller CSR footprint: 43.1 to 21.5 MiB).
   - `LmerIndex.pairwise(..., diag_offset=r, trim=True)` allocates `[B, S - r]` directly in `compute_gram`, alongside precomputed 1D `inv_x`/`inv_y`, `copy=False`, in-place normalization/RBF finish, and `np.empty` output (self-Gram 1k × 300 bp CUDA 1.33× faster, 87.0 to 65.6 ms).
-  - `LmerIndex.impact` / `mutation_impact`: non-RBF skips shared windows on CPU and Metal (12.6× faster on 300 bp SNPs), RBF CPU uses `_add_window_both` for differing ref windows (1.25× faster on 19 bp SNPs), `impact.py` skips alt RC packing, uses diff-only CPU/CUDA table lookups and a fused CUDA `impact_kernel_cuda` fallback (1.7× faster, zero `[n, S]` temporaries), and `_query_reduce_cpu` / `_METAL_REDUCE` skip `exp(0.0)` for unhit SVs.
+  - `LmerIndex.impact` / `mutation_impact`: non-RBF skips shared windows on CPU and Metal (12.6× faster on 300 bp SNPs), RBF CPU uses `_add_window_both` for differing ref windows (1.25× faster on 19 bp SNPs), `impact.py` skips alt RC packing, uses diff-only CPU/CUDA table lookups and a fused CUDA `impact_kernel_cuda` fallback (1.7× faster, zero `[n, S]` temporaries), `_METAL_REDUCE` skips `exp(0.0)` for unhit SVs, and CPU l-mer index RBF reductions (`_query_reduce_cpu`, `_query_impact_cpu`, `_query_variant_delta_cpu`, `_query_mutants_cpu`) replace scalar libm `exp` with branchless SIMD `_fast_exp_f64` (plus branchless non-RBF mutant dot products).
 - **In-silico mutagenesis** (`ism.py`, `kernels/direct.py`, `weighted.py`, `direct_gpu.py`, `lmer_index*.py`):
   - Symmetric single-popcount 3-base-at-once `raw_diag_mutants` across CPU, CUDA, and Metal (zero `new_f`/`new_rc` host-to-device uploads, exact `N`-base handling).
   - Fused zero-temp `_ism_table` (CPU 2.24× faster, 26.3 to 11.7 ms; CUDA 25.5× faster, 20.1 to 0.79 ms).
@@ -44,8 +46,13 @@ All notable changes to gkmsvm-lite are documented here. The format follows
   - Parallel `encode_codes_batch` and `encode_one_hot_batch` across `as_batch` (8.0× faster at 20k × 300 bp), `build_model` (32.7× faster at 20k SVs), `extract_loci`, `extract_variants`, `cli._load_sequences`, and `train._to_codes`; per-chromosome bulk reads in `loci_sequences` and `variant_sequences`.
   - Replaced `argmax().astype(uint8)` in `codec.to_codes()` with parallel Numba CPU and CUDA kernels (9.8× faster CPU OHE ingestion at 2k × 300 bp with zero `int64` temporary; `DeltaSVM` CPU on OHE drops from 11.0 to 2.0 ms).
   - `gkmsvm predict --batch-size` now defaults to `auto` (`None`), matching `GkmSVM.__call__`.
-- **Examples** (`examples/`):
+- **Examples & benchmarks** (`examples/`, `benchmarks/`):
   - Switched attribution plots in `gkmexplain_encode.ipynb` and `gkmexplain_replication.ipynb` from bar plots and heatmaps to zoomed `logomaker` sequence logos, switched all example notebooks and `run_dsqtl_cli.py` to canonical `uint8` base codes (converting to one-hot only at plotting/TF-MoDISco edges), hardened memory cleanup before TF-MoDISco, and refreshed saved timings with auto-scaled `µs`/`ms`/`s` units and cold-vs-warm comparisons.
+  - Refreshed Sherlock (EPYC 9384X, L40S, A100, P100) and Apple M5 benchmark results and regenerated all application-note figures (with whole-node GPU job packing in `benchmarks/sherlock/`).
+
+### Fixed
+
+- MLX Metal ISM and `mutant_diag` kernels (`ism.py`, `kernels/direct_gpu.py`) now deduce buffer address spaces with `auto`, fixing Metal shader compilation failures.
 
 ## [0.3.1] - 2026-12-12
 
@@ -204,7 +211,8 @@ Removed or renamed API:
 
 First release.
 
-[Unreleased]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/adamyhe/gkmsvm-lite/compare/v0.2.1...v0.2.2

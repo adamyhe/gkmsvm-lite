@@ -47,15 +47,15 @@ Training the `-t 2` l=10 k=6 d=3 model on GM12878 DHSs (300 bp) with a 2,048-col
 
 | N | libsvm (precomputed Gram) | SMO | Nyström | SMO peak vs libsvm |
 |---|---|---|---|---|
-| 1,000 | 0.12 s | 0.13 s | 0.34 s | 440 vs 512 MB |
-| 2,000 | 0.31 s | 0.30 s | 0.45 s | 446 vs 582 MB |
-| 5,000 | 1.34 s | 2.47 s | 1.03 s | 472 vs 1082 MB |
-| 10,000 | 4.12 s | 11.0 s | 2.62 s | 600 vs 1849 MB |
-| 20,000 | 13.2 s | 37.0 s | 8.09 s | 823 vs 3845 MB |
-| 30,000 | 25.9 s | 77.0 s | 16.6 s | 1065 vs 7747 MB |
-| 43,768 | 48.4 s | 150 s | 34.6 s | 1324 vs 15519 MB |
+| 1,000 | 0.09 s | 0.09 s | 0.19 s | 381 vs 471 MB |
+| 2,000 | 0.26 s | 0.21 s | 0.88 s | 386 vs 552 MB |
+| 5,000 | 1.29 s | 2.06 s | 2.23 s | 415 vs 1060 MB |
+| 10,000 | 4.16 s | 9.13 s | 5.60 s | 486 vs 1776 MB |
+| 20,000 | 13.1 s | 31.8 s | 16.6 s | 605 vs 3788 MB |
+| 30,000 | 25.0 s | 68.2 s | 27.0 s | 760 vs 7685 MB |
+| 43,768 | 49.3 s | 132 s | 50.1 s | 907 vs 15455 MB |
 
-SMO and libsvm give the same models to the solvers' tolerance (SV counts within 5 of each other, held-out scores r >= 0.99999 against the exact model). With a cache smaller than N, SMO recomputes evicted columns, so it trades time for O(cache × N) memory; the C SMO extension stores cached columns in float32 (2× column capacity per RAM budget), uses division-free WSS3 with sorted active-set shrinking and fused SVR gradient updates, and transfers batched GPU columns in a single contiguous float32 D2H copy. Note: the Nyström column in the table above reflects the earlier N × N approximate-Gram implementation; `solver="nystrom"` now computes `K_nm` once, forms the feature map via Cholesky + in-place `solve_triangular` (with `eigh` fallback), and solves linear SVM/SVR directly on the N × m Nyström features (O(N × m) memory, returning <= m landmark SVs).
+SMO and libsvm give the same models to the solvers' tolerance (SV counts within 5 of each other, held-out scores r >= 0.99999 against the exact model). With a cache smaller than N, SMO recomputes evicted columns, so it trades time for O(cache × N) memory; the C SMO extension stores cached columns in float32 (2× column capacity per RAM budget), uses division-free WSS3 with sorted active-set shrinking and fused SVR gradient updates, and transfers batched GPU columns in a single contiguous float32 D2H copy. `solver="nystrom"` computes `K_nm` once, forms the feature map via Cholesky + in-place `solve_triangular` (with `eigh` fallback), and solves linear SVM/SVR directly on the N × m Nyström features (O(N × m) memory, returning <= m landmark SVs; 4,959 vs 15,455 MB at N = 43,768).
 
 On an Apple M4 (CPU), `-t 3` SMO at N=1,000 takes 1.2 s and `-t 5` SMO at N=600 takes 1.4 s; both previously computed one column at a time through the one-hot path (80 s and 2.7 h). Biases and SV counts match the earlier code.
 
