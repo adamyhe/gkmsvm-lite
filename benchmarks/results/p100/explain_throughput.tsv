@@ -12,6 +12,7 @@
 # lite_cpu_threads: 16
 # lsgkm: gkmpredict: ls-gkm 0.1.1 (bioconda) (/home/groups/akundaje/ayhe/envs/lsgkm/bin/gkmpredict); gkmexplain: source build (/home/groups/akundaje/ayhe/src/lsgkm/bin/gkmexplain)
 # mlsgkm: mLS-GKM 2bb06be
+# spliced: gkmsvm-lite CPU -t 3 ISM rows rerun at commit 6719927 (2026-12-15 11:17 UTC); other rows as above
 # gpu_date: 2026-12-14 07:40 UTC
 # gpu_host: sh02-12n07.int
 # gpu_command: explain_throughput.py --device cuda --gpu-only --threads 16 --output results/p100/parts/explain_throughput.gpu.tsv
@@ -44,8 +45,8 @@ t3	gkmsvm_t3_l10_k6_d3_c10_g2_t16_negset1.model.txt	perturbation	1000	gkmsvm-lit
 t3	gkmsvm_t3_l10_k6_d3_c10_g2_t16_negset1.model.txt	perturbation	10000	gkmsvm-lite	cpu	16	ok	104.30475843697786	106.13204340077937	1157.05859375	64	0.0	0.0		False					94.22225069423818
 t3	gkmsvm_t3_l10_k6_d3_c10_g2_t16_negset1.model.txt	ISM	10	LS-GKM	cpu	16	ok	193.5639414396137	193.5639414396137	264.0546875	10	9.913690914773593e-06	1.603016867083577e-05							0.05166251485491531
 t3	gkmsvm_t3_l10_k6_d3_c10_g2_t16_negset1.model.txt	ISM	10	mLS-GKM	cpu	16	ok	88.25212373910472	88.25212373910472	268.4609375	10	9.913690914773593e-06	1.603016867083577e-05							0.11331172074184293
-t3	gkmsvm_t3_l10_k6_d3_c10_g2_t16_negset1.model.txt	ISM	100	gkmsvm-lite	cpu	16	ok	12.863990658894181	12.881466071587056	428.55078125	64	0.0	0.0		False	ISM = f(mutant) - f(x)	768.0	7.125910972405336e-12	1.7754852827710786e-11	7.763091518020009
-t3	gkmsvm_t3_l10_k6_d3_c10_g2_t16_negset1.model.txt	ISM	1000	gkmsvm-lite	cpu	16	ok	123.38985215779394	121.95016076089814	744.546875	64	0.0	0.0		False	ISM = f(mutant) - f(x)	768.0	7.125910972405336e-12	1.7754852827710786e-11	8.200071191055272
+t3	gkmsvm_t3_l10_k6_d3_c10_g2_t16_negset1.model.txt	ISM	100	gkmsvm-lite	cpu	16	ok	11.104914292693138	10.43796708388254	426.01953125	64	0.0	0.0		False	ISM = f(mutant) - f(x)	768	1.420447093281041e-12	3.5391726318808054e-12	9.580409594739177
+t3	gkmsvm_t3_l10_k6_d3_c10_g2_t16_negset1.model.txt	ISM	1000	gkmsvm-lite	cpu	16	ok	103.04874049685895	100.53403578745201	741.0	64	0.0	0.0		False	ISM = f(mutant) - f(x)	768	1.420447093281041e-12	3.5391726318808054e-12	9.946880100528237
 t2	encode_ENCFF579AOX.model.txt.gz	hypothetical	100	gkmsvm-lite	cuda		ok	0.40380678325891495	0.03450592886656523	554.83203125	64	4.718447854656915e-16	1.241844165385739e-15	215.31982421875	False	sum(importance) = f(x) - b - c	100.0	1.2434497875801753e-14	1.113061300040092e-15	2898.0526907912263
 t2	encode_ENCFF579AOX.model.txt.gz	hypothetical	1000	gkmsvm-lite	cuda		ok	0.7085550897754729	0.33448662934824824	547.8125	64	4.718447854656915e-16	1.241844165385739e-15	223.81689453125	False	sum(importance) = f(x) - b - c	1000.0	1.4210854715202004e-14	1.2720700571886766e-15	2989.656124516886
 t2	encode_ENCFF579AOX.model.txt.gz	hypothetical	10000	gkmsvm-lite	cuda		ok	1.4583832728676498	0.536932114046067	2319.6171875	64	3.608224830031759e-16	9.496455382361535e-16	276.33154296875	True	sum(importance) = f(x) - b - c	10000.0	1.4210854715202004e-14	7.459250514369529e-16	18624.328361819746

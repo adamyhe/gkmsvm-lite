@@ -3,21 +3,21 @@ ISM	LS-GKM	cpu	16.0	264.02734375
 ISM	LS-GKM	cpu	1.0	255.3671875	
 ISM	mLS-GKM	cpu	16.0	268.1640625	
 ISM	mLS-GKM	cpu	1.0	255.83203125	
-ISM	gkmsvm-lite	cpu	16.0	473.2109375	
-ISM	gkmsvm-lite	cpu	1.0	465.5703125	
+ISM	gkmsvm-lite	cpu	16.0	473.15234375	
+ISM	gkmsvm-lite	cpu	1.0	465.484375	
 GkmExplain	LS-GKM	cpu	1.0	258.3671875	
 GkmExplain	mLS-GKM	cpu	16.0	316.49609375	
 GkmExplain	mLS-GKM	cpu	1.0	258.87109375	
-GkmExplain	gkmsvm-lite	cpu	16.0	472.28125	
-GkmExplain	gkmsvm-lite	cpu	1.0	465.58203125	
+GkmExplain	gkmsvm-lite	cpu	16.0	473.15625	
+GkmExplain	gkmsvm-lite	cpu	1.0	466.51171875	
 deltaSVM	LS-GKM	cpu	16.0	263.86328125	
 deltaSVM	LS-GKM	cpu	1.0	255.3515625	
 deltaSVM	mLS-GKM	cpu	16.0	273.77734375	
 deltaSVM	mLS-GKM	cpu	1.0	263.31640625	
 deltaSVM	gkmsvm-lite	cpu	16.0	477.83203125	
-deltaSVM	gkmsvm-lite	cpu	1.0	474.05078125	
-deltaSVM scoring	gkmsvm-lite	cpu	16.0	294.90625	
-deltaSVM scoring	gkmsvm-lite	cpu	1.0	295.98046875	
+deltaSVM	gkmsvm-lite	cpu	1.0	473.87109375	
+deltaSVM scoring	gkmsvm-lite	cpu	16.0	294.9609375	
+deltaSVM scoring	gkmsvm-lite	cpu	1.0	295.984375	
 ISM	gkmsvm-lite	cuda		586.74609375	183.22900390625
 GkmExplain	gkmsvm-lite	cuda		589.828125	183.4765625
 deltaSVM	gkmsvm-lite	cuda		587.57421875	255.1044921875

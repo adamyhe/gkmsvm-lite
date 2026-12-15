@@ -3,22 +3,22 @@ training speedup, GPU vs LS-GKM 16 threads, N=20000	54.60201706749418
 training speedup, CPU vs LS-GKM, both 16 thread(s), N=20000	14.390104273154776
 training speedup, CPU vs LS-GKM, both 1 thread(s), N=20000	8.574833878282881
 prediction speedup, GPU vs LS-GKM, 15087 SVs	275.025
-ISM speedup, gkmsvm-lite CPU vs LS-GKM, both 16 thread(s)	18.483544878556078
-ISM speedup, gkmsvm-lite CPU vs LS-GKM, both 1 thread(s)	4.001390085887818
+ISM speedup, gkmsvm-lite CPU vs LS-GKM, both 16 thread(s)	19.087366307553534
+ISM speedup, gkmsvm-lite CPU vs LS-GKM, both 1 thread(s)	4.82441075559037
 ISM speedup, gkmsvm-lite GPU vs fastest LS-GKM (16 thread(s))	92.0518102094106
-ISM speedup, gkmsvm-lite CPU vs mLS-GKM, both 16 thread(s)	4.825424621145401
-ISM speedup, gkmsvm-lite CPU vs mLS-GKM, both 1 thread(s)	4.02945462509363
+ISM speedup, gkmsvm-lite CPU vs mLS-GKM, both 16 thread(s)	4.9830618497941055
+ISM speedup, gkmsvm-lite CPU vs mLS-GKM, both 1 thread(s)	4.858247712720023
 ISM speedup, gkmsvm-lite GPU vs fastest mLS-GKM (16 thread(s))	24.031595363550917
-GkmExplain speedup, gkmsvm-lite CPU vs LS-GKM, both 1 thread(s)	5.811154205306987
+GkmExplain speedup, gkmsvm-lite CPU vs LS-GKM, both 1 thread(s)	5.9749149716672365
 GkmExplain speedup, gkmsvm-lite GPU vs fastest LS-GKM (1 thread(s))	318.1434470023431
-GkmExplain speedup, gkmsvm-lite CPU vs mLS-GKM, both 16 thread(s)	7.478721821768331
-GkmExplain speedup, gkmsvm-lite CPU vs mLS-GKM, both 1 thread(s)	7.8866182974230705
+GkmExplain speedup, gkmsvm-lite CPU vs mLS-GKM, both 16 thread(s)	7.993029471065384
+GkmExplain speedup, gkmsvm-lite CPU vs mLS-GKM, both 1 thread(s)	8.108866513654762
 GkmExplain speedup, gkmsvm-lite GPU vs fastest mLS-GKM (16 thread(s))	35.9557202782002
-deltaSVM table build speedup, gkmsvm-lite CPU vs LS-GKM, both 16 thread(s)	114.1825379140947
-deltaSVM table build speedup, gkmsvm-lite CPU vs LS-GKM, both 1 thread(s)	1.9236988768531926
+deltaSVM table build speedup, gkmsvm-lite CPU vs LS-GKM, both 16 thread(s)	281.5301047486731
+deltaSVM table build speedup, gkmsvm-lite CPU vs LS-GKM, both 1 thread(s)	6.063951637307881
 deltaSVM table build speedup, gkmsvm-lite GPU vs fastest LS-GKM (1 thread(s))	123.77888511305106
-deltaSVM table build speedup, gkmsvm-lite CPU vs mLS-GKM, both 16 thread(s)	2.5098089430072763
-deltaSVM table build speedup, gkmsvm-lite CPU vs mLS-GKM, both 1 thread(s)	1.9187547374960214
+deltaSVM table build speedup, gkmsvm-lite CPU vs mLS-GKM, both 16 thread(s)	6.188220962084379
+deltaSVM table build speedup, gkmsvm-lite CPU vs mLS-GKM, both 1 thread(s)	6.04836654636109
 deltaSVM table build speedup, gkmsvm-lite GPU vs fastest mLS-GKM (16 thread(s))	11.981631357913415
 dsQTL AUPRC base rate (fraction of dsQTLs)	0.02027623723904059
 dsQTL AUPRC deltaSVM-sum (paper_t2)	0.1931455411100908
