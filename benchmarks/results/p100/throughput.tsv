@@ -12,7 +12,7 @@
 # c_binaries: LS-GKM:/home/groups/akundaje/ayhe/envs/lsgkm/bin/gkmpredict,mLS-GKM:/home/groups/akundaje/ayhe/src/mLS-GKM/bin/gkmpredict
 # mlsgkm: mLS-GKM 2bb06be
 # lite_cpu_threads: 16
-# spliced: gkmsvm-lite CPU -t 3 rows rerun at commit 6719927 (2026-12-15 11:13 UTC); other rows as above
+# spliced: gkmsvm-lite CPU -t 2 1,000-SV row rerun at commit e9317d5 (2026-12-15 11:58 UTC); other rows as above
 # gpu_date: 2026-12-14 07:15 UTC
 # gpu_host: sh02-12n07.int
 # gpu_command: throughput_sweep.py --device cuda --gpu-only --threads 16 --output results/p100/parts/throughput.gpu.tsv
@@ -23,7 +23,7 @@
 kernel	n_sv	n_seqs	implementation	path	device	threads	status	first_s	steady_s	peak_rss_mb	seqs_per_sec
 t2	1000	1000	LS-GKM	gkmpredict	cpu	16	ok	5.222497806884348	5.222497806884348	34.51953125	191.47925704856976
 t2	1000	1000	mLS-GKM	gkmpredict	cpu	16	ok	2.8680773437954485	2.8680773437954485	35.96484375	348.66563210483633
-t2	1000	1000	gkmsvm-lite	l-mer table	cpu	16	ok	0.1960587208159268	0.00792614370584488	339.01171875	126164.75768192069
+t2	1000	1000	gkmsvm-lite	l-mer table	cpu	16	ok	2.7966931518167257	0.004869813099503517	424.3515625	205346.68981484137
 t2	4000	1000	LS-GKM	gkmpredict	cpu	16	ok	6.473112758249044	6.473112758249044	34.859375	154.48518160380334
 t2	4000	1000	mLS-GKM	gkmpredict	cpu	16	ok	3.34287936007604	3.34287936007604	36.2734375	299.14331098602764
 t2	4000	1000	gkmsvm-lite	l-mer table	cpu	16	ok	0.05958734638988972	0.004326087888330221	323.8515625	231155.72910516596
