@@ -480,9 +480,7 @@ def _query_mutants_cpu(
                     f_ref[j] = _fast_exp_f64(g_ref * ref[b, j] * inv_ds[j])
             else:
                 for j in range(S):
-                    rj = ref[b, j]
-                    if rj != 0.0:
-                        raw_ref += coef[j] * inv_ds[j] * rj
+                    raw_ref += coef[j] * inv_ds[j] * ref[b, j]
             d_old[:] = 0.0
             _add_hits(
                 d_old,
@@ -572,9 +570,7 @@ def _query_mutants_cpu(
                     else:
                         dk_dot = 0.0
                         for j in range(S):
-                            tj = tmp[j]
-                            if tj != 0.0:
-                                dk_dot += coef[j] * inv_ds[j] * tj
+                            dk_dot += coef[j] * inv_ds[j] * tmp[j]
                         out[v, p, b] = scale * dk_dot + raw_ref * (scale - dx)
     return out
 
