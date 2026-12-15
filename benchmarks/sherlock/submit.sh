@@ -17,7 +17,8 @@
 # Panels that time nothing (fig1a fig1d s1 s4-completeness s5) run as one small
 # job, "other": any GPU with 16 GB+, 4 CPUs, 32 GB (v0.3.0rc1: 48 min, ~1 core,
 # 19 GB peak).
-# A setup job (envs, install, tests, downloads) runs first.
+# A setup job (envs, install, tests, downloads) runs first, on any CPU node
+# (akundaje, normal or owners; it is idempotent, so a preempted one requeues).
 #
 #   bash benchmarks/sherlock/submit.sh                    # fig1b fig1c s2 s3 s4-explain
 #   bash benchmarks/sherlock/submit.sh --quick            # small settings, results/quick/
@@ -182,7 +183,7 @@ setup_dep=()
 if [[ $SETUP -eq 1 ]]; then
     want_ctcf=
     [[ " ${PANELS[*]} " == *" s3b "* ]] && want_ctcf=s3b
-    id=$(submit setup --partition="$PARTITION" --cpus-per-task=8 --mem=32G \
+    id=$(submit setup --partition="$PARTITION,normal,owners" --requeue --cpus-per-task=8 --mem=32G \
         --time=06:00:00 -- setup $want_ctcf)
     setup_dep=(--dependency=afterok:$id)
 elif [[ -n $SETUP_JOB ]]; then
